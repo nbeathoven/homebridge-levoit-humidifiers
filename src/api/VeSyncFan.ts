@@ -511,9 +511,9 @@ export default class VeSyncFan {
 
   /**
    * Updates device state from the VeSync API.
-   * Implements a 5-second cache to prevent excessive API calls.
-   * This cache works in conjunction with background polling (10-second interval)
-   * to ensure fresh data while minimizing API load.
+   * Implements a 15-second cache to prevent excessive API calls.
+   * This cache works in conjunction with background polling (30-second interval)
+   * to ensure fresh data while minimizing API load and respecting quota limits.
    *
    * Thread-safe: Uses AsyncLock to prevent concurrent updates.
    *
@@ -522,9 +522,10 @@ export default class VeSyncFan {
   public async updateInfo(): Promise<void> {
     return this.lock.acquire('update-info', async () => {
       try {
-        // 5-second cache prevents excessive API calls
-        // Background polling (10s) ensures cache is refreshed regularly
-        if (Date.now() - this.lastCheck < 5 * 1000) {
+        // 15-second cache prevents excessive API calls
+        // Background polling (30s) ensures cache is refreshed regularly
+        // while respecting VeSync API quota limits
+        if (Date.now() - this.lastCheck < 15 * 1000) {
           return;
         }
 

@@ -49,11 +49,12 @@ export default class VeSyncAccessory {
 
   /**
    * Background polling interval to keep device state fresh.
-   * Polls every 10 seconds to ensure characteristics have current data
-   * without blocking HomeKit read handlers.
+   * Polls every 30 seconds to balance freshness with API quota limits.
+   * The VeSync API has daily quotas (3200 + 1500 * device count), so we
+   * need to be conservative with polling frequency.
    */
   private pollingInterval: NodeJS.Timeout | null = null;
-  private readonly POLLING_INTERVAL_MS = 10000; // 10 seconds
+  private readonly POLLING_INTERVAL_MS = 30000; // 30 seconds
 
   public get UUID() {
     return this.device.uuid.toString();
