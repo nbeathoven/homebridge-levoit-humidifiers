@@ -197,27 +197,21 @@ export default class VeSyncAccessory {
     return service;
   }
 
-  /**
-   * Sets ConfiguredName on a service, using HAPStorage to track whether the user
-   * has customized it. Only sets the default name if no override exists in storage.
-   * Persists user renames via the change event.
+  /** Keep the saved per-service name. Older releases appended another
+   * optional ConfiguredName on every restart, even when already present.
    */
   private ensureConfiguredName(service: Service, name: string): void {
-    const key = `homebridge-levoit-humidifiers-configured-name-${name.replaceAll(' ', '_')}`;
-    service.addOptionalCharacteristic(
-      this.platform.Characteristic.ConfiguredName,
-    );
-    if (!this.platform.api.hap.HAPStorage.storage().getItem(key)) {
-      service.setCharacteristic(
-        this.platform.Characteristic.ConfiguredName,
-        name,
-      );
+    const type = this.platform.Characteristic.ConfiguredName;
+    const entries = service.optionalCharacteristics;
+    let found = false;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].UUID !== type.UUID) continue;
+      if (found) entries.splice(i, 1);
+      found = true;
     }
-    service
-      .getCharacteristic(this.platform.Characteristic.ConfiguredName)
-      .on('change', ({ newValue }) => {
-        this.platform.api.hap.HAPStorage.storage().setItemSync(key, newValue);
-      });
+    if (!found) service.addOptionalCharacteristic(type);
+    const characteristic = service.getCharacteristic(type);
+    if (!characteristic.value) characteristic.updateValue(name);
   }
 
   /**

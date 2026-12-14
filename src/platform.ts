@@ -93,7 +93,9 @@ export default class Platform implements DynamicPlatformPlugin {
    */
   configureAccessory(accessory: PlatformAccessory<UnknownContext>) {
     this.log.info('Loading accessory from cache:', accessory.displayName);
+    const legacy = 'device' in accessory.context;
     accessory.context = { name: accessory.displayName };
+    if (legacy) this.api.updatePlatformAccessories([accessory]);
     this.cachedAccessories.push(accessory as VeSyncPlatformAccessory);
   }
 
@@ -174,6 +176,7 @@ export default class Platform implements DynamicPlatformPlugin {
         this.registeredDevices.push(
           new VeSyncAccessory(this, existingAccessory, device),
         );
+        this.api.updatePlatformAccessories([existingAccessory]);
 
         return;
       }

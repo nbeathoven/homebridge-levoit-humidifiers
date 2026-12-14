@@ -910,11 +910,11 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
   const accessory = new api.platformAccessory('Humidifier Test', uuid);
   accessory.context = { device: { client: { token: 'secret' } } };
   const { Service, Characteristic } = api.hap;
-  const storage = api.hap.HAPStorage.storage;
-  api.hap.HAPStorage.storage = () => ({
-    getItem: () => undefined,
-    setItemSync: () => {},
-  });
+  let saves = 0;
+  api.updatePlatformAccessories = () => {
+    saves++;
+    assert.equal('device' in accessory.context, false);
+  };
   try {
     const sliders = ['Mist', 'Warm Mist'].map((name, i) => {
       const slider = accessory
@@ -926,6 +926,10 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
       });
       return slider;
     });
+    const service = accessory.getService('Mist');
+    for (let i = 0; i < 4; i++)
+      service.addOptionalCharacteristic(Characteristic.ConfiguredName);
+    service.setCharacteristic(Characteristic.ConfiguredName, 'My mist');
     platform.configureAccessory(accessory);
     const fan = createFan(createClient(), LV600S_OLD, { uuid });
     fan.updateInfo = async () => {};
@@ -935,6 +939,17 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
     await platform.discoverDevices();
     assert.equal(platform.registeredDevices.length, 1);
     assert.deepEqual(accessory.context, { name: fan.name });
+    assert.ok(saves >= 2);
+    assert.equal(
+      service.getCharacteristic(Characteristic.ConfiguredName).value,
+      'My mist',
+    );
+    assert.equal(
+      service.optionalCharacteristics.filter(
+        (c: { UUID: string }) => c.UUID === Characteristic.ConfiguredName.UUID,
+      ).length,
+      1,
+    );
     for (const slider of sliders) {
       assert.equal(slider.props.validValues, undefined);
       assert.equal(slider.props.maxValue, 100);
@@ -943,6 +958,5 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
     }
   } finally {
     for (const device of platform.registeredDevices) device.stopPolling();
-    api.hap.HAPStorage.storage = storage;
   }
 });
