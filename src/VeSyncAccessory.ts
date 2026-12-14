@@ -1,8 +1,10 @@
+import { toPercent } from './utils/levels';
+import { timing } from './utils/timing';
 import { boundedWrite } from './utils/write';
 import { Service, CharacteristicSetHandler } from 'homebridge';
 
 import Platform, { VeSyncPlatformAccessory } from './platform';
-import CurrentState from './characteristics/CurrentState';
+import CurrentState, { currentState } from './characteristics/CurrentState';
 import Humidity from './characteristics/Humidity';
 import Active from './characteristics/Active';
 import VeSyncFan from './api/VeSyncFan';
@@ -35,10 +37,6 @@ const WaterSensorName = 'Water Tank Empty';
 /** Default filterWarningLevel (%) when options.filterWarningLevel is unset. */
 const DEFAULT_FILTER_WARNING_LEVEL = 10;
 
-/** Converts a device level to a HomeKit 0-100 percentage, clamped. */
-const toPercent = (level: number, max: number): number =>
-  max > 0 ? Math.max(0, Math.min(100, Math.round((level / max) * 100))) : 0;
-
 export type AccessoryThisType = ThisType<{
   humidifierService: Service;
   platform: Platform;
@@ -67,15 +65,12 @@ export default class VeSyncAccessory {
   private readonly filterWarningLevel: number;
   private readonly hasChildLock: boolean;
 
-  /**
-   * Background polling interval to keep device state fresh.
-   * Defaults to 30 seconds to balance freshness with API quota limits, but can be
-   * overridden via options.pollingInterval in the config for users hitting VeSync's
-   * daily quota (3200 + 1500 * device count), e.g. when sharing quota with another integration.
-   * Clamped to a 10-second minimum to avoid hammering the API.
-   */
-  private pollingInterval: NodeJS.Timeout | null = null;
-  private readonly POLLING_INTERVAL_MS: number;
+  // Only one scheduled poll owns the next refresh. A write can replace it
+  // while an older read is still in flight, so each schedule has a revision.
+  private pollTimer: NodeJS.Timeout | null = null;
+  private readonly basePollMs: number;
+  private stopped = false;
+  private pollRevision = 0;
 
   public get UUID() {
     return this.device.uuid.toString();
@@ -89,7 +84,7 @@ export default class VeSyncAccessory {
     const config = platform.config;
     const accessories = config.accessories ? config.accessories : {};
     const configuredPollingSeconds = Number(config.options?.pollingInterval);
-    this.POLLING_INTERVAL_MS =
+    this.basePollMs =
       (Number.isFinite(configuredPollingSeconds) && configuredPollingSeconds > 0
         ? Math.max(configuredPollingSeconds, 10)
         : 30) * 1000;
@@ -149,19 +144,23 @@ export default class VeSyncAccessory {
       .onGet(Active.get.bind(this))
       .onSet(this.write('Active', Active.set.bind(this)));
 
+    // HAP defaults to Auto. Seed the supported target before narrowing
+    // the allowed values so a new accessory starts in a valid state.
+    const target =
+      this.platform.Characteristic.TargetHumidifierDehumidifierState;
+    const current =
+      this.platform.Characteristic.CurrentHumidifierDehumidifierState;
     service
-      .getCharacteristic(
-        this.platform.Characteristic.TargetHumidifierDehumidifierState,
-      )
-      .updateValue(1)
-      .setProps({ validValues: [1] })
+      .getCharacteristic(target)
+      .updateValue(target.HUMIDIFIER)
+      .setProps({ validValues: [target.HUMIDIFIER] })
       .onGet(TargetState.get.bind(this));
 
     service
-      .getCharacteristic(
-        this.platform.Characteristic.CurrentHumidifierDehumidifierState,
-      )
-      .setProps({ validValues: [0, 1, 2] })
+      .getCharacteristic(current)
+      .setProps({
+        validValues: [current.INACTIVE, current.IDLE, current.HUMIDIFYING],
+      })
       .onGet(CurrentState.get.bind(this));
 
     service
@@ -268,6 +267,8 @@ export default class VeSyncAccessory {
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
+      // Earlier builds cached discrete device levels. HAP merges properties,
+      // so only an explicit null clears the old restriction on a restored slider.
       .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(MistLevel.get.bind(this))
       .onSet(this.write('MistLevel', MistLevel.set.bind(this)));
@@ -341,6 +342,7 @@ export default class VeSyncAccessory {
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
+      // Warm Mist has its own legacy list, independent of the main slider.
       .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(WarmMistLevel.get.bind(this))
       .onSet(this.write('WarmMistLevel', WarmMistLevel.set.bind(this)));
@@ -521,9 +523,11 @@ export default class VeSyncAccessory {
       : ContactSensorState.CONTACT_DETECTED;
   }
 
-  private stopped = false;
-  private revision = 0;
-
+  /**
+   * All characteristic writes cross this boundary. The device owns confirmed
+   * state, while this adapter owns HomeKit status codes and notifications.
+   * A failed second step can leave a successful first step to publish.
+   */
   private write(
     name: string,
     handler: CharacteristicSetHandler,
@@ -540,21 +544,12 @@ export default class VeSyncAccessory {
         const { HapStatusError, HAPStatus } = this.platform.api.hap;
         if (error instanceof HapStatusError) throw error;
         this.platform.log.warn(
-          'VeSync write failed for ' +
-            name +
-            ' after ' +
-            (Date.now() - start) +
-            ' ms',
+          `VeSync write failed for ${name} after ${Date.now() - start} ms`,
         );
         throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
       } finally {
         this.platform.log.debug(
-          'Write ' +
-            name +
-            ' ms=' +
-            (Date.now() - start) +
-            ' success=' +
-            success,
+          `Write ${name} ms=${Date.now() - start} success=${success}`,
         );
         // HAP stores the raw requested percentage after the setter returns.
         // Publish the normalized level and any successful intermediate steps then.
@@ -565,7 +560,7 @@ export default class VeSyncAccessory {
           } catch {
             this.platform.log.warn('Could not publish reconciled state');
           }
-          this.schedule(5500, true);
+          this.schedule(timing.verifyAfterWrite, true);
         });
       }
     };
@@ -576,43 +571,48 @@ export default class VeSyncAccessory {
     this.schedule(this.nextDelay(), false);
   }
 
+  /** Back off on failure without shortening a user-configured slow interval. */
   private nextDelay() {
-    const base = this.POLLING_INTERVAL_MS;
+    const base = this.basePollMs;
     const failures = this.device.failureCount;
     if (failures)
       return Math.max(
         base,
-        Math.min(300000, base * 2 ** Math.min(5, failures)),
+        Math.min(timing.maxPollBackoff, base * 2 ** Math.min(5, failures)),
       );
-    return this.device.isOn ? base : Math.max(base, 60000);
+    return this.device.isOn ? base : Math.max(base, timing.offPollFloor);
   }
 
+  /**
+   * Reschedule after completion so slow polls cannot accumulate. A superseded
+   * read may refresh the model but must not displace a follow-up verification.
+   */
   private schedule(delay: number, force: boolean) {
     if (this.stopped) return;
-    const revision = ++this.revision;
-    if (this.pollingInterval) clearTimeout(this.pollingInterval);
-    this.pollingInterval = setTimeout(
+    const revision = ++this.pollRevision;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = setTimeout(
       async () => {
         try {
           await this.device.updateInfo(force);
-          if (!this.stopped && revision === this.revision)
+          if (!this.stopped && revision === this.pollRevision)
             this.updateAllCharacteristics();
         } catch {
           this.platform.log.warn('Status synchronization failed');
         } finally {
-          if (revision === this.revision)
+          if (revision === this.pollRevision)
             this.schedule(this.nextDelay(), false);
         }
       },
       Math.max(delay, this.device.quotaDelay),
     );
-    this.pollingInterval.unref();
+    this.pollTimer.unref();
   }
 
   public stopPolling() {
     this.stopped = true;
-    if (this.pollingInterval) clearTimeout(this.pollingInterval);
-    this.pollingInterval = null;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = null;
   }
 
   /**
@@ -635,16 +635,7 @@ export default class VeSyncAccessory {
       .getCharacteristic(
         this.platform.Characteristic.CurrentHumidifierDehumidifierState,
       )
-      .updateValue(
-        !device.isOn
-          ? this.platform.Characteristic.CurrentHumidifierDehumidifierState
-              .INACTIVE
-          : device.isHumidifying
-            ? this.platform.Characteristic.CurrentHumidifierDehumidifierState
-                .HUMIDIFYING
-            : this.platform.Characteristic.CurrentHumidifierDehumidifierState
-                .IDLE,
-      );
+      .updateValue(currentState(device, this.platform));
 
     this.humidifierService
       .getCharacteristic(
@@ -705,7 +696,7 @@ export default class VeSyncAccessory {
     if (this.lightService) {
       this.lightService
         .getCharacteristic(this.platform.Characteristic.On)
-        .updateValue(device.lightOn === 'on');
+        .updateValue(device.isLightOn);
       this.lightService
         .getCharacteristic(this.platform.Characteristic.Brightness)
         .updateValue(device.brightnessLevel);

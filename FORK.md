@@ -2,7 +2,31 @@
 
 Based on upstream v1.23.4. Use Node 22 or 24. Install dependencies with `npm install --ignore-scripts --no-package-lock`, then run `npm run lint && npm run build && npm test && npm pack`. The tests use mock devices. No VeSync credentials are required.
 
-## Behavior in 1.23.4-nima.3
+## Maintainer guide
+
+Start with the boundary where the symptom appears. The HomeKit adapter publishes state, the device model reconciles readings, and the API client handles transport and authentication.
+
+| Component | Responsibility | Rule to preserve |
+| --- | --- | --- |
+| [Platform](src/platform.ts) | Discovery, pairing and retry | Only a complete inventory can justify removing an accessory. Store only its name in the cache context. |
+| [Accessory](src/VeSyncAccessory.ts) | HomeKit services, writes and polling | Serve reads from memory. Publish the device's normalized value after HomeKit commits the requested value. |
+| [Characteristics](src/characteristics) | User intent and model-specific behavior | Mist zero means power off. Warm Mist zero disables only heat. |
+| [Slider conversion](src/utils/levels.ts) | Percentages and device levels | Use the same rounding rule for reads and notifications. |
+| [Slider timers](src/utils/debounce.ts) | Drag events and paired off requests | Each slider owns its timer. All waiting callers receive the final command outcome. |
+| [Write queue](src/utils/write.ts) | Deadlines and device ordering | Keep each device's multi-step actions together. Never dispatch expired work. |
+| [Device model](src/api/VeSyncFan.ts) | Confirmed state and incoming telemetry | Missing fields preserve prior readings. A fresh humidity measurement does not confirm a mist setting. |
+| [VeSync client](src/api/VeSync.ts) | Session, request priority and account quota | Only replay a rejected authentication attempt once. A timeout leaves the command outcome uncertain. |
+| [Timing](src/utils/timing.ts) | Shared timing values in milliseconds | Keep the verification poll outside the grace window and the write deadline inside Homebridge's timeout. |
+
+### Trace a mist change
+
+Moving Mist to 89% on an LV600S selects level 8. The slider timer combines the drag events. The device queue runs any required power and mode changes before sending level 8. An accepted command protects the setting against older cloud readings. HomeKit then receives 89%, and a later poll checks the device. If the power step succeeds and the level step fails, HomeKit receives the confirmed power state and the write error.
+
+### Where to add tests
+
+Use [the regression suite](src/api/VeSyncFan.spec.ts) to check device payloads and telemetry. For slider, ordering or notification bugs, use the Homebridge integration fixture. It exercises the real characteristic handlers against a simulated cloud, including the value Homebridge stores after a setter resolves. Test both orders of paired events and include a failure path.
+
+## Behavior in 1.23.4-nima.4
 
 - Both fan sliders retain their HomeKit identity and clear old level restrictions. Positive percentages map to at least level 1. HomeKit receives the rounded device percentage after the write completes.
 - Mist 0 powers off the humidifier. Warm Mist 0 disables heat. Heat stays disabled when main power is off or cannot be verified. A stale power reading triggers a fresh check before enabling heat.

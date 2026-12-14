@@ -4,33 +4,25 @@ import {
   Nullable,
 } from 'homebridge';
 
+import type Platform from '../platform';
+import type VeSyncFan from '../api/VeSyncFan';
 import { AccessoryThisType } from '../VeSyncAccessory';
 
 /**
- * CurrentState characteristic handler for the Humidifier service.
- * Indicates whether the humidifier is currently humidifying or idle.
- *
- * Returns:
- * - INACTIVE: Device is off
- * - IDLE: Target reached, or in Manual mode
- * - HUMIDIFYING: Device is on and actively humidifying (in Auto/Humidity/Sleep mode)
- *
- * Note: Uses cached device state from background polling to avoid slow read warnings.
+ * HomeKit distinguishes inactive, idle and humidifying. Keep this read
+ * consistent with the state pushed by the accessory after each refresh.
  */
+export function currentState(device: VeSyncFan, platform: Platform) {
+  const states = platform.Characteristic.CurrentHumidifierDehumidifierState;
+  if (!device.isOn) return states.INACTIVE;
+  return device.isHumidifying ? states.HUMIDIFYING : states.IDLE;
+}
+
 const characteristic: {
   get: CharacteristicGetHandler;
 } & AccessoryThisType = {
-  /**
-   * Gets the current humidifier state (IDLE or HUMIDIFYING).
-   * Uses cached state to ensure fast response times.
-   */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
-    // Use cached state - background polling keeps this fresh
-    const { HUMIDIFYING, IDLE, INACTIVE } =
-      this.platform.Characteristic.CurrentHumidifierDehumidifierState;
-
-    if (!this.device.isOn) return INACTIVE;
-    return this.device.isHumidifying ? HUMIDIFYING : IDLE;
+    return currentState(this.device, this.platform);
   },
 };
 

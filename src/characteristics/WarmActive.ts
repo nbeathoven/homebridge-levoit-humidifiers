@@ -10,33 +10,18 @@ import {
 import { AccessoryThisType } from '../VeSyncAccessory';
 
 /**
- * WarmActive characteristic handler for the Warm Mist service.
- * Controls whether warm mist is enabled (on/off).
- *
- * Behavior:
- * - Turning off sets warm mist level to 0
- *
- * Note: Uses cached device state from background polling to avoid slow read warnings.
+ * Warm Mist controls heat independently of the main power switch.
+ * Only enable heat after verifying power. The device uses a level command
+ * for both the switch and the slider, so paired off requests share a result.
  */
 const characteristic: {
   get: CharacteristicGetHandler;
   set: CharacteristicSetHandler;
 } & AccessoryThisType = {
-  /**
-   * Gets whether warm mist is currently enabled.
-   * Returns true only if device is on AND warm mist is enabled.
-   * Uses cached state to ensure fast response times.
-   */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
-    // Use cached state - background polling keeps this fresh
     return this.device.isOn && this.device.warmEnabled;
   },
 
-  /**
-   * Sets warm mist on/off state.
-   * - Off: Sets warm mist level to 0
-   * - On: Resumes previous level or starts at the lowest level
-   */
   set: async function (value: CharacteristicValue) {
     const on = Boolean(value);
     const action = ordered(this.device.uuid, async () => {

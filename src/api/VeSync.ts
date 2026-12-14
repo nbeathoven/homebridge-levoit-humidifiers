@@ -1,3 +1,4 @@
+import { timing } from '../utils/timing';
 import { AsyncResource } from 'node:async_hooks';
 import { writeSignal } from '../utils/write';
 import axios, { AxiosInstance } from 'axios';
@@ -245,25 +246,17 @@ export interface DeviceInfoResponse {
 }
 
 /**
- * VeSync API client for authenticating and communicating with VeSync devices.
- *
- * Features:
- * - Two-step authentication with session persistence
- * - Automatic cross-region detection and switching
- * - Session token caching to disk for faster re-authentication
- * - Automatic token refresh on 401 errors
- * - Login backoff to prevent API abuse
- * - Support for US and EU API endpoints
- *
- * The authentication flow:
- * 1. Step 1: authByPWDOrOTM - Authenticates with email/password, returns authorizeCode
- * 2. Step 2: loginByAuthorizeCode4Vesync - Exchanges authorizeCode for session token
- * 3. If cross-region detected, retries step 2 with correct region
+ * One client owns the session, request queue and quota for a VeSync account.
+ * Login exchanges an authorization code for a session and may redirect to
+ * another region. Reuse that session until it expires. Only authentication
+ * failures permit a single automatic replay of a device command.
  */
 export default class VeSync {
   private api?: AxiosInstance;
   private accountId?: string;
   private token?: string;
+  // Opaque tokens have no issued-at claim. Keep their original acquisition
+  // time across restarts so checking a token never extends its lifetime.
   private sessionStarted = Date.now();
   private readonly lock = new AsyncLock();
   private quotaUntil = 0;
@@ -272,6 +265,11 @@ export default class VeSync {
     return Math.max(0, this.quotaUntil - Date.now());
   }
 
+  /**
+   * Serialize traffic per account. Commands jump ahead of queued polls but
+   * cannot interrupt an in-flight read. Check quota after acquiring the lock
+   * because a preceding request may have exhausted it while this one waited.
+   */
   private request<T>(work: () => Promise<T>, interactive = false): Promise<T> {
     // Bind async context before entering the queue to retain the right
     // command's deadline even when a background poll releases the lock.
@@ -387,18 +385,15 @@ export default class VeSync {
     );
   }
 
-  /**
-   * Gets axios options for device API calls.
-   * @returns Axios configuration with baseURL and timeout
-   */
-  private AXIOS_OPTIONS() {
-    return {
-      baseURL: this.baseURL,
-      timeout: Math.min(
-        6000,
-        Math.max(1, Number(this.config.options?.apiTimeout) || 5500),
-      ),
-    };
+  /** Leave part of the HomeKit deadline available for queueing and cleanup. */
+  private get requestTimeoutMs() {
+    const configured =
+      Number(this.config.options?.apiTimeout) || timing.defaultRequestTimeout;
+    return Math.min(timing.maxRequestTimeout, Math.max(1, configured));
+  }
+
+  private deviceOptions() {
+    return { baseURL: this.baseURL, timeout: this.requestTimeoutMs };
   }
 
   /**
@@ -406,14 +401,11 @@ export default class VeSync {
    * @param host - Optional host override (defaults to baseURL)
    * @returns Axios configuration with authentication headers
    */
-  private AUTH_AXIOS_OPTIONS(host?: string) {
+  private authOptions(host?: string) {
     return {
       baseURL: host ?? this.baseURL,
       signal: writeSignal(),
-      timeout: Math.min(
-        6000,
-        Math.max(1, Number(this.config.options?.apiTimeout) || 5500),
-      ),
+      timeout: this.requestTimeoutMs,
       headers: {
         'Content-Type': 'application/json; charset=UTF-8',
         'User-Agent': this.BYPASS_HEADER_UA,
@@ -533,15 +525,12 @@ export default class VeSync {
         return null;
       }
 
-      // Also protect against extremely old tokens if exp is missing
+      // JWT claims use seconds. Legacy files may store seconds or milliseconds.
+      // Use the saved validation time only when no issuance time is available.
       const stored = session.issuedAt;
-      const issuedMs = iat
-        ? iat * 1000
-        : stored
-          ? stored < 1e12
-            ? stored * 1000
-            : stored
-          : session.lastValidatedAt;
+      let issuedMs = session.lastValidatedAt;
+      if (stored) issuedMs = stored < 1e12 ? stored * 1000 : stored;
+      if (iat) issuedMs = iat * 1000;
       if (!Number.isFinite(issuedMs) || issuedMs > now + 60000) return null;
       session.issuedAt = issuedMs;
       if (now - issuedMs > this.TOKEN_MAX_AGE_MS) {
@@ -590,6 +579,8 @@ export default class VeSync {
         lastValidatedAt: Date.now(),
       };
 
+      // An interrupted write must leave the previous session intact. Create
+      // the replacement with owner-only permissions before the atomic rename.
       const temporary =
         this.sessionFilePath + '.' + crypto.randomUUID() + '.tmp';
       try {
@@ -660,7 +651,7 @@ export default class VeSync {
     }
 
     this.api = axios.create({
-      ...this.AXIOS_OPTIONS(),
+      ...this.deviceOptions(),
       headers: {
         'content-type': 'application/json',
         'accept-language': this.LANG,
@@ -714,6 +705,8 @@ export default class VeSync {
           err.config.headers = err.config.headers || {};
           err.config.headers.tk = this.token!;
           err.config.headers.accountid = this.accountId!;
+          // Axios has already serialized the first request. Replace credentials
+          // in both the headers and JSON payload or the retry can reuse the old token.
           const body =
             typeof err.config.data === 'string'
               ? JSON.parse(err.config.data)
@@ -769,7 +762,10 @@ export default class VeSync {
   ): boolean {
     if (responseCode === 0) this.quotaWait = 0;
     if (responseCode === QUOTA_EXCEEDED_CODE) {
-      this.quotaWait = Math.min(3600000, Math.max(300000, this.quotaWait * 2));
+      this.quotaWait = Math.min(
+        timing.maxQuotaCooldown,
+        Math.max(timing.initialQuotaCooldown, this.quotaWait * 2),
+      );
       this.quotaUntil = Date.now() + this.quotaWait;
       this.log.warn(
         'VeSync API daily quota exceeded. The quota formula is "3200 + 1500 * user owned device number".',
@@ -854,32 +850,15 @@ export default class VeSync {
         return offlineResult;
       }
 
-      if (!response?.data) {
-        this.debugMode.debug(
-          '[SEND COMMAND]',
-          'No response data!! JSON:',
-          String(response?.data?.code),
-        );
-      }
-
-      const isSuccess =
-        response?.data?.code === 0 && (response.data.result?.code ?? 0) === 0;
-      if (isSuccess) {
-        this.debugMode.debug(
-          '[SEND COMMAND]',
-          `Successfully sent command ${method} to ${fan.name}`,
-          `with (${JSON.stringify(body)})!`,
-          `Response: ${String(response.data?.code)}`,
-        );
-      } else {
-        this.debugMode.debug(
-          '[SEND COMMAND]',
-          `Failed to send command ${method} to ${fan.name}`,
-          `with (${JSON.stringify(body)})!`,
-          `Response: ${String(response?.data?.code)}`,
-        );
-      }
-
+      // A successful envelope can still contain a failed device command.
+      // Older models omit the inner code on success.
+      const code = response.data?.code;
+      const deviceCode = response.data?.result?.code;
+      const isSuccess = code === 0 && (deviceCode ?? 0) === 0;
+      this.debugMode.debug(
+        '[SEND COMMAND]',
+        `${method} response=${code} device=${deviceCode ?? 'absent'}`,
+      );
       return isSuccess;
     }, true);
   }
@@ -913,8 +892,8 @@ export default class VeSync {
           ...this.generateBody(true),
         },
         {
-          timeout: Math.min(this.AXIOS_OPTIONS().timeout, 2200),
-          signal: AbortSignal.timeout(2500),
+          timeout: Math.min(this.requestTimeoutMs, timing.statusTimeout),
+          signal: AbortSignal.timeout(timing.statusDeadline),
         },
       );
 
@@ -928,14 +907,6 @@ export default class VeSync {
       const offlineResult = this.handleDeviceOffline(response.data?.msg, null);
       if (offlineResult !== undefined) {
         return offlineResult;
-      }
-
-      if (!response?.data) {
-        this.debugMode.debug(
-          '[GET DEVICE INFO]',
-          'No response data!! JSON:',
-          String(response?.data?.code),
-        );
       }
 
       if (response.data?.code !== 0 || (response.data.result?.code ?? 0) !== 0)
@@ -1212,7 +1183,7 @@ export default class VeSync {
       resp = await axios.post(
         '/globalPlatform/api/accountAuth/v1/authByPWDOrOTM',
         body,
-        this.AUTH_AXIOS_OPTIONS(this.baseURL),
+        this.authOptions(this.baseURL),
       );
     } catch (e) {
       this.debugMode.debug(
@@ -1222,7 +1193,7 @@ export default class VeSync {
       resp = await axios.post(
         '/globalPlatform/api/accountAuth/v1/authByPWDOrOTM',
         body,
-        this.AUTH_AXIOS_OPTIONS(ACCOUNT_HOST),
+        this.authOptions(ACCOUNT_HOST),
       );
     }
 
@@ -1283,7 +1254,7 @@ export default class VeSync {
       const resp = await axios.post(
         '/user/api/accountManage/v1/loginByAuthorizeCode4Vesync',
         body,
-        this.AUTH_AXIOS_OPTIONS(host),
+        this.authOptions(host),
       );
       return resp?.data;
     } catch (e) {
@@ -1323,6 +1294,8 @@ export default class VeSync {
       const { code, msg, result } = response.data ?? {};
       if (this.handleQuotaExceeded(code, msg))
         throw new Error('VeSync quota exceeded');
+      // Returning an empty list here authorizes accessory removal. A missing
+      // field, truncated page or error is never evidence of an empty account.
       const list: DeviceListItem[] = result?.list;
       if (
         code !== 0 ||
@@ -1338,7 +1311,7 @@ export default class VeSync {
       ) {
         throw new Error('Incomplete VeSync device list');
       }
-      const devices = (list as DeviceListItem[])
+      const devices = list
         .filter(
           ({ deviceType, type }) =>
             deviceTypes.some(({ isValid }) => isValid(deviceType)) &&

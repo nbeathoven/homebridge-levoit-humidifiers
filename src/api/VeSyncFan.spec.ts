@@ -1,3 +1,6 @@
+import LightState from '../characteristics/LightState';
+import LightBrightness from '../characteristics/LightBrightness';
+import { toLevel, toPercent } from '../utils/levels';
 import Mist from '../characteristics/MistLevel';
 import Warm from '../characteristics/WarmMistLevel';
 import Active from '../characteristics/Active';
@@ -972,6 +975,10 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
   }
 });
 
+/**
+ * Exercise real HAP callbacks against an in-memory accessory. Mock only the
+ * VeSync transport so write ordering, HAP errors and value commits stay real.
+ */
 async function integrationFixture() {
   const runtime = '../../node_modules/homebridge/dist/api';
   const { HomebridgeAPI } = await import(runtime);
@@ -1029,6 +1036,7 @@ async function integrationFixture() {
   };
 }
 
+// Let the accessory publish normalized values after HAP commits the raw write.
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 describe('Homebridge HAP write integration', () => {
   for (const isWarm of [true, false])
@@ -1242,9 +1250,10 @@ describe('Scheduling and recovery', () => {
   });
   it('backs off after errors, then returns to normal polling and schedules a post-write check', async () => {
     const f = await integrationFixture();
+    // Inspect the scheduled delay without sleeping through a full polling cycle.
     const monitor = f.bridge as unknown as {
       nextDelay(): number;
-      pollingInterval: { _idleTimeout: number };
+      pollTimer: { _idleTimeout: number };
     };
     try {
       assert.equal(monitor.nextDelay(), 30000);
@@ -1260,7 +1269,7 @@ describe('Scheduling and recovery', () => {
       assert.equal(monitor.nextDelay(), 30000);
       await f.power.handleSetRequest(false);
       await flush();
-      assert.equal(monitor.pollingInterval._idleTimeout, 5500);
+      assert.equal(monitor.pollTimer._idleTimeout, 5500);
       assert.equal(monitor.nextDelay(), 60000);
     } finally {
       f.bridge.stopPolling();
@@ -1302,6 +1311,7 @@ describe('Scheduling and recovery', () => {
       const timer = timers.get(fans[1].uuid)!;
       assert.ok(timer);
       failed = false;
+      // Fire only this device’s retry without advancing other HAP timers.
       const retry = (timer as unknown as { _onTimeout: () => void })._onTimeout;
       clearTimeout(timer);
       retry();
@@ -1330,4 +1340,35 @@ describe('Scheduling and recovery', () => {
       f.bridge.stopPolling();
     }
   });
+});
+
+describe('Night light switch compatibility', () => {
+  for (const model of [CLASSIC_300S, 'LUH-D301S-WUSR']) {
+    it('accepts boolean and numeric switch values for ' + model, async () => {
+      const client = createClient();
+      const device = createFan(client, model, {
+        brightnessLevel: 0,
+        lightOn: 'off',
+      });
+      const { calls } = stubSendCommand(client);
+      const context = { device, updateAllCharacteristics() {} };
+      for (const value of [true, false, 1, 0]) {
+        await LightState.set.call(context, value, undefined);
+        assert.equal(device.isLightOn, Boolean(value));
+      }
+      // A late slider callback must not reverse the preceding off command.
+      await LightBrightness.set.call(context, 75, undefined);
+      assert.equal(calls.length, 4);
+      assert.equal(device.isLightOn, false);
+    });
+  }
+});
+
+it('round trips every mist step through the HomeKit percentage scale', () => {
+  for (const steps of [2, 3, 9, 34]) {
+    assert.equal(toLevel(1, steps), 1);
+    for (let level = 0; level <= steps; level++) {
+      assert.equal(toLevel(toPercent(level, steps), steps), level);
+    }
+  }
 });

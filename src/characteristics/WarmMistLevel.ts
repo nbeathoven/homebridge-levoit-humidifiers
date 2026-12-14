@@ -1,3 +1,4 @@
+import { toLevel, toPercent } from '../utils/levels';
 import { checked } from '../utils/write';
 import {
   CharacteristicGetHandler,
@@ -9,50 +10,22 @@ import { AccessoryThisType } from '../VeSyncAccessory';
 import { debounceSet } from '../utils/debounce';
 
 /**
- * WarmMistLevel characteristic handler for the Warm Mist service.
- * Controls the warm mist level (0-3 typically, device-specific).
- *
- * HomeKit displays this as a percentage (0-100%), which we convert to/from
- * device-specific levels (e.g., 0-3 for most models).
- *
- * Features:
- * - Returns 0 if device is off.
- * - Only updates if value actually changed
- *
- * Note: Uses cached device state from background polling to avoid slow read warnings.
+ * Zero disables heat without stopping cool mist. A positive level can
+ * only be sent while main power is confirmed. Both the heat switch and
+ * the selected level must match before a write can be skipped.
  */
 const characteristic: {
   get: CharacteristicGetHandler;
   set: CharacteristicSetHandler;
 } & AccessoryThisType = {
-  /**
-   * Gets the current warm mist level as a percentage (0-100).
-   * Converts from device level (0-3) to percentage.
-   * Returns 0 if the device is off.
-   * Uses cached state to ensure fast response times.
-   */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
-    // Use cached state - background polling keeps this fresh
-    if (!this.device.isOn || !this.device.warmEnabled) {
-      return 0;
-    }
-    // Convert device level (0-3) to percentage (0-100)
-    const maxLevel = this.device.deviceType.warmMistLevels ?? 0;
-    if (maxLevel === 0) {
-      return 0;
-    }
-    return Math.round((this.device.warmLevel / maxLevel) * 100);
+    if (!this.device.isOn || !this.device.warmEnabled) return 0;
+    return toPercent(
+      this.device.warmLevel,
+      this.device.deviceType.warmMistLevels ?? 0,
+    );
   },
 
-  /**
-   * Sets the warm mist level from a percentage (0-100) with debouncing.
-   * Implements 300ms debounce to batch rapid slider changes from HomeKit.
-   *
-   * Logic:
-   * - Converts percentage to device level (0-3)
-   * - Clamps value to device-specific range (0 to warmMistLevels)
-   * - Only updates if value actually changed to avoid unnecessary API calls
-   */
   set: async function (value: CharacteristicValue) {
     const device = this.device;
 
@@ -61,27 +34,21 @@ const characteristic: {
       'WarmMistLevel',
       value,
       async (finalValue) => {
-        const maxLevel = device.deviceType.warmMistLevels ?? 0;
+        const level = toLevel(
+          finalValue,
+          device.deviceType.warmMistLevels ?? 0,
+        );
 
-        // Convert percentage (0-100) to device level (0-3)
-        // Round to nearest level
-        const deviceLevel = Math.round((finalValue / 100) * maxLevel);
-
-        // Clamp to valid range
-        const clamped =
-          finalValue <= 0 ? 0 : Math.max(1, Math.min(maxLevel, deviceLevel));
-
-        if (clamped > 0 && !(await device.canEnableHeat())) return;
-        const enabled = clamped > 0;
+        if (level > 0 && !(await device.canEnableHeat())) return;
+        const enabled = level > 0;
         if (
           !device.fresh('warm') ||
-          device.warmLevel !== clamped ||
+          device.warmLevel !== level ||
           device.warmEnabled !== enabled
         ) {
-          await checked(device.changeWarmMistLevel(clamped));
+          await checked(device.changeWarmMistLevel(level));
         }
 
-        // Update all HomeKit characteristics immediately
         this.updateAllCharacteristics();
       },
     );

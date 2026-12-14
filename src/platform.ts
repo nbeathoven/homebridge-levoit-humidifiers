@@ -1,3 +1,4 @@
+import { timing } from './utils/timing';
 import {
   DynamicPlatformPlugin,
   PlatformAccessory,
@@ -40,6 +41,8 @@ export default class Platform implements DynamicPlatformPlugin {
   private readonly client: VeSync;
   private retry?: NodeJS.Timeout;
   private stopped = false;
+  // Inventory failures affect the account. A single device failure should
+  // retry only that UUID without registering healthy devices a second time.
   private readonly retries = new Map<string, NodeJS.Timeout>();
 
   constructor(
@@ -97,6 +100,8 @@ export default class Platform implements DynamicPlatformPlugin {
    */
   configureAccessory(accessory: PlatformAccessory<UnknownContext>) {
     this.log.info('Loading accessory from cache:', accessory.displayName);
+    // Older caches serialized the entire device, including its authenticated
+    // client. Scrub that reference before discovery, even if login later fails.
     const legacy = 'device' in accessory.context;
     accessory.context = { name: accessory.displayName };
     if (legacy) this.api.updatePlatformAccessories([accessory]);
@@ -134,11 +139,12 @@ export default class Platform implements DynamicPlatformPlugin {
       const devices = await this.client.getDevices();
       await Promise.all(devices.map(this.loadDevice.bind(this)));
 
-      // Track which device UUIDs were successfully loaded
-      const loadedDeviceUUIDs = new Set(devices.map((device) => device.uuid));
+      // Inventory determines membership. A device that failed initialization
+      // still exists and must keep its pairing until a successful retry.
+      const discoveredUUIDs = new Set(devices.map((device) => device.uuid));
 
       // Remove accessories for devices that no longer exist
-      this.checkOldDevices(loadedDeviceUUIDs);
+      this.checkOldDevices(discoveredUUIDs);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       this.log.error(
@@ -148,7 +154,7 @@ export default class Platform implements DynamicPlatformPlugin {
       if (this.stopped) return;
       this.retry = setTimeout(
         () => this.discoverDevices(),
-        Math.max(300000, this.client.quotaDelay || 0),
+        Math.max(timing.discoveryRetry, this.client.quotaDelay || 0),
       );
       this.retry.unref();
     }
@@ -212,6 +218,8 @@ export default class Platform implements DynamicPlatformPlugin {
       ]);
       this.registeredDevices.push(instance);
     } catch (error: unknown) {
+      // Construction starts polling before registration. Release the timer if
+      // Homebridge rejects registration so the retry has a single owner.
       instance?.stopPolling();
       if (!this.stopped && !this.retries.has(device.uuid)) {
         const timer = setTimeout(
@@ -219,7 +227,7 @@ export default class Platform implements DynamicPlatformPlugin {
             this.retries.delete(device.uuid);
             void this.loadDevice(device);
           },
-          Math.max(60000, this.client.quotaDelay || 0),
+          Math.max(timing.deviceRetry, this.client.quotaDelay || 0),
         );
         timer.unref();
         this.retries.set(device.uuid, timer);
@@ -235,11 +243,11 @@ export default class Platform implements DynamicPlatformPlugin {
    * Compares cached accessories against currently registered devices
    * and unregisters any that are no longer present.
    *
-   * @param loadedDeviceUUIDs - Set of UUIDs for devices that were successfully loaded
+   * @param discoveredUUIDs - UUIDs returned by the complete, validated inventory
    */
-  private checkOldDevices(loadedDeviceUUIDs: Set<string>) {
+  private checkOldDevices(discoveredUUIDs: Set<string>) {
     [...this.cachedAccessories].forEach((accessory) => {
-      const exists = loadedDeviceUUIDs.has(accessory.UUID);
+      const exists = discoveredUUIDs.has(accessory.UUID);
 
       if (!exists) {
         this.log.info('Removing accessory:', accessory.displayName);

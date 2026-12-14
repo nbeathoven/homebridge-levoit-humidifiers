@@ -9,31 +9,17 @@ import {
 import { AccessoryThisType } from '../VeSyncAccessory';
 
 /**
- * AutoDrying characteristic handler for the Auto Dry switch.
- * Controls whether the device automatically dries its wick filter after it
- * turns off (prevents mold/odor in evaporative models).
- *
- * Like child lock, this is a persistent device setting independent of power
- * state - the switch reflects the setting even while the device is off.
- *
- * Note: Uses cached device state from background polling to avoid slow read warnings.
+ * Auto Dry is a persistent preference on evaporative models. It can run
+ * after shutoff, so the switch remains readable while power is off.
  */
 const characteristic: {
   get: CharacteristicGetHandler;
   set: CharacteristicSetHandler;
 } & AccessoryThisType = {
-  /**
-   * Gets whether automatic drying is enabled.
-   * Uses cached state to ensure fast response times.
-   */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
-    // Use cached state - background polling keeps this fresh
     return this.device.autoDrying;
   },
 
-  /**
-   * Enables or disables automatic drying.
-   */
   set: async function (value: CharacteristicValue) {
     return ordered(this.device.uuid, async () => {
       await checked(this.device.changeAutoDrying(value as boolean));
