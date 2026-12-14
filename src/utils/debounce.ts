@@ -46,14 +46,18 @@ export function debounceSet(
 }
 
 // A later explicit power-off supersedes any slider waiting to turn it back on.
-export function cancelPending(uuid: string, controls: string[]) {
+export function settlePending(
+  uuid: string,
+  controls: string[],
+  outcome: Promise<void>,
+) {
   for (const control of controls) {
     const key = uuid + ':' + control;
     const batch = batches.get(key);
     if (batch) {
       batches.delete(key);
       clearTimeout(batch.timer);
-      batch.reject(new Error('Superseded by power off'));
+      outcome.then(batch.resolve, batch.reject);
     }
   }
 }

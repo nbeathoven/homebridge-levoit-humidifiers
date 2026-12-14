@@ -39,6 +39,8 @@ export default class Platform implements DynamicPlatformPlugin {
   public readonly debugger: DebugMode;
   private readonly client: VeSync;
   private retry?: NodeJS.Timeout;
+  private stopped = false;
+  private readonly retries = new Map<string, NodeJS.Timeout>();
 
   constructor(
     public readonly log: Logger,
@@ -79,6 +81,8 @@ export default class Platform implements DynamicPlatformPlugin {
     );
 
     this.api.on('shutdown', () => {
+      this.stopped = true;
+      for (const timer of this.retries.values()) clearTimeout(timer);
       clearTimeout(this.retry);
       for (const accessory of this.registeredDevices) accessory.stopPolling();
     });
@@ -138,10 +142,14 @@ export default class Platform implements DynamicPlatformPlugin {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       this.log.error(
-        'Discovery failed, retaining accessories and retrying in 5 minutes:',
+        'Discovery failed, retaining accessories for retry:',
         message,
       );
-      this.retry = setTimeout(() => this.discoverDevices(), 300000);
+      if (this.stopped) return;
+      this.retry = setTimeout(
+        () => this.discoverDevices(),
+        Math.max(300000, this.client.quotaDelay || 0),
+      );
       this.retry.unref();
     }
   }
@@ -153,9 +161,18 @@ export default class Platform implements DynamicPlatformPlugin {
    * @param device The VeSync device to load
    */
   private async loadDevice(device: VeSyncFan) {
+    let instance: VeSyncAccessory | undefined;
+    if (
+      this.stopped ||
+      this.registeredDevices.some((a) => a.UUID === device.uuid)
+    )
+      return;
     try {
       // Update device info to get current state
       await device.updateInfo();
+      if (this.stopped) return;
+      if (device.failureCount && !device.explicitlyOffline)
+        throw new Error('No initial device status');
       const { uuid, name } = device;
 
       // Check if this device was previously cached
@@ -173,10 +190,9 @@ export default class Platform implements DynamicPlatformPlugin {
         existingAccessory.context = { name };
 
         // Create VeSyncAccessory instance (starts background polling)
-        this.registeredDevices.push(
-          new VeSyncAccessory(this, existingAccessory, device),
-        );
+        instance = new VeSyncAccessory(this, existingAccessory, device);
         this.api.updatePlatformAccessories([existingAccessory]);
+        this.registeredDevices.push(instance);
 
         return;
       }
@@ -190,15 +206,26 @@ export default class Platform implements DynamicPlatformPlugin {
       accessory.context = { name };
 
       // Create VeSyncAccessory instance (starts background polling) and register with Homebridge
-      this.registeredDevices.push(new VeSyncAccessory(this, accessory, device));
-      return this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
+      instance = new VeSyncAccessory(this, accessory, device);
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
         accessory,
       ]);
+      this.registeredDevices.push(instance);
     } catch (error: unknown) {
+      instance?.stopPolling();
+      if (!this.stopped && !this.retries.has(device.uuid)) {
+        const timer = setTimeout(
+          () => {
+            this.retries.delete(device.uuid);
+            void this.loadDevice(device);
+          },
+          Math.max(60000, this.client.quotaDelay || 0),
+        );
+        timer.unref();
+        this.retries.set(device.uuid, timer);
+      }
       const message = error instanceof Error ? error.message : String(error);
-      this.log.error(
-        `Error for device: ${device.name}:${device.uuid} | ${message}`,
-      );
+      this.log.error('Device initialization failed, retry scheduled', message);
       return null;
     }
   }

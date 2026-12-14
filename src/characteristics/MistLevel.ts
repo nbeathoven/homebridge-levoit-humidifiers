@@ -74,7 +74,8 @@ const characteristic: {
 
       // Level 0 turns device off
       if (clamped === 0) {
-        if (device.isOn) await checked(device.setPower(false));
+        if (device.isOn || !device.fresh('power'))
+          await checked(device.setPower(false));
         this.updateAllCharacteristics();
         return;
       }
@@ -91,7 +92,7 @@ const characteristic: {
       }
 
       // Only update if value actually changed
-      if (device.mistLevel !== clamped) {
+      if (device.mistLevel !== clamped || !device.fresh('mist')) {
         await checked(device.changeMistLevel(clamped));
       }
 

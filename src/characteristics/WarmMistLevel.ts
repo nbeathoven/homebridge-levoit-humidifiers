@@ -71,10 +71,12 @@ const characteristic: {
         const clamped =
           finalValue <= 0 ? 0 : Math.max(1, Math.min(maxLevel, deviceLevel));
 
-        // Avoid no-op - only update if value actually changed
+        if (clamped > 0 && !(await device.canEnableHeat())) return;
+        const enabled = clamped > 0;
         if (
+          !device.fresh('warm') ||
           device.warmLevel !== clamped ||
-          device.warmEnabled !== clamped > 0
+          device.warmEnabled !== enabled
         ) {
           await checked(device.changeWarmMistLevel(clamped));
         }

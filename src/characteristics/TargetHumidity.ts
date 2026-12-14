@@ -57,7 +57,8 @@ const characteristic: {
       humidity,
       async (finalValue) => {
         if (finalValue <= 0) {
-          await checked(device.setPower(false));
+          if (device.isOn || !device.fresh('power'))
+            await checked(device.setPower(false));
           this.updateAllCharacteristics();
           return;
         }

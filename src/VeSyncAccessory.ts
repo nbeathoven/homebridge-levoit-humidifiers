@@ -1,5 +1,5 @@
 import { boundedWrite } from './utils/write';
-import { Service } from 'homebridge';
+import { Service, CharacteristicSetHandler } from 'homebridge';
 
 import Platform, { VeSyncPlatformAccessory } from './platform';
 import CurrentState from './characteristics/CurrentState';
@@ -147,12 +147,13 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.Active)
       .onGet(Active.get.bind(this))
-      .onSet(boundedWrite(Active.set.bind(this)));
+      .onSet(this.write('Active', Active.set.bind(this)));
 
     service
       .getCharacteristic(
         this.platform.Characteristic.TargetHumidifierDehumidifierState,
       )
+      .updateValue(1)
       .setProps({ validValues: [1] })
       .onGet(TargetState.get.bind(this));
 
@@ -160,7 +161,7 @@ export default class VeSyncAccessory {
       .getCharacteristic(
         this.platform.Characteristic.CurrentHumidifierDehumidifierState,
       )
-      .setProps({ validValues: [1, 2] })
+      .setProps({ validValues: [0, 1, 2] })
       .onGet(CurrentState.get.bind(this));
 
     service
@@ -169,7 +170,7 @@ export default class VeSyncAccessory {
       )
       .setProps({ minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(TargetHumidity.get.bind(this))
-      .onSet(boundedWrite(TargetHumidity.set.bind(this)));
+      .onSet(this.write('TargetHumidity', TargetHumidity.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
@@ -179,7 +180,7 @@ export default class VeSyncAccessory {
       service
         .getCharacteristic(this.platform.Characteristic.LockPhysicalControls)
         .onGet(ChildLock.get.bind(this))
-        .onSet(boundedWrite(ChildLock.set.bind(this)));
+        .onSet(this.write('ChildLock', ChildLock.set.bind(this)));
     } else if (
       service.testCharacteristic(
         this.platform.Characteristic.LockPhysicalControls,
@@ -263,13 +264,13 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(Active.get.bind(this))
-      .onSet(boundedWrite(Active.set.bind(this)));
+      .onSet(this.write('Active', Active.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
       .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(MistLevel.get.bind(this))
-      .onSet(boundedWrite(MistLevel.set.bind(this)));
+      .onSet(this.write('MistLevel', MistLevel.set.bind(this)));
 
     this.humidifierService.addLinkedService(service);
     return service;
@@ -292,7 +293,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(DisplayState.get.bind(this))
-      .onSet(boundedWrite(DisplayState.set.bind(this)));
+      .onSet(this.write('DisplayState', DisplayState.set.bind(this)));
     return service;
   }
 
@@ -336,13 +337,13 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(WarmActive.get.bind(this))
-      .onSet(boundedWrite(WarmActive.set.bind(this)));
+      .onSet(this.write('WarmActive', WarmActive.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
       .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(WarmMistLevel.get.bind(this))
-      .onSet(boundedWrite(WarmMistLevel.set.bind(this)));
+      .onSet(this.write('WarmMistLevel', WarmMistLevel.set.bind(this)));
 
     return service;
   }
@@ -366,7 +367,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(SleepState.get.bind(this))
-      .onSet(boundedWrite(SleepState.set.bind(this)));
+      .onSet(this.write('SleepState', SleepState.set.bind(this)));
     return service;
   }
 
@@ -390,7 +391,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(LightState.get.bind(this))
-      .onSet(boundedWrite(LightState.set.bind(this)));
+      .onSet(this.write('LightState', LightState.set.bind(this)));
 
     const props = this.device.deviceType.hasColorMode
       ? { minValue: 39, maxValue: 100 }
@@ -405,7 +406,7 @@ export default class VeSyncAccessory {
       .getCharacteristic(this.platform.Characteristic.Brightness)
       .setProps(props)
       .onGet(LightBrightness.get.bind(this))
-      .onSet(boundedWrite(LightBrightness.set.bind(this)));
+      .onSet(this.write('LightBrightness', LightBrightness.set.bind(this)));
 
     return service;
   }
@@ -429,7 +430,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(AutoProState.get.bind(this))
-      .onSet(boundedWrite(AutoProState.set.bind(this)));
+      .onSet(this.write('AutoProState', AutoProState.set.bind(this)));
     return service;
   }
 
@@ -453,7 +454,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(AutoDrying.get.bind(this))
-      .onSet(boundedWrite(AutoDrying.set.bind(this)));
+      .onSet(this.write('AutoDrying', AutoDrying.set.bind(this)));
     return service;
   }
 
@@ -520,46 +521,98 @@ export default class VeSyncAccessory {
       : ContactSensorState.CONTACT_DETECTED;
   }
 
-  /**
-   * Starts background polling to periodically update device state.
-   * This ensures characteristics always have fresh data without blocking
-   * HomeKit read requests, which prevents "slow to respond" warnings.
-   */
-  private startPolling(): void {
-    this.device
-      .updateInfo()
-      .then(() => this.updateAllCharacteristics())
-      .catch((err) => {
-        this.platform.log.debug(
-          `[${this.device.name}] Initial device update failed:`,
-          err instanceof Error ? err.message : String(err),
-        );
-      });
+  private stopped = false;
+  private revision = 0;
 
-    this.pollingInterval = setInterval(() => {
-      this.device
-        .updateInfo()
-        // Push fresh state so event-driven characteristics (e.g. the contact
-        // sensors) can trigger HomeKit automations without a read first.
-        .then(() => this.updateAllCharacteristics())
-        .catch((err) => {
-          this.platform.log.debug(
-            `[${this.device.name}] Background polling update failed:`,
-            err instanceof Error ? err.message : String(err),
-          );
+  private write(
+    name: string,
+    handler: CharacteristicSetHandler,
+  ): CharacteristicSetHandler {
+    const run = boundedWrite(handler);
+    return async (...args) => {
+      const start = Date.now();
+      let success = false;
+      try {
+        await run(...args);
+        success = true;
+      } catch (error) {
+        this.device.invalidate();
+        const { HapStatusError, HAPStatus } = this.platform.api.hap;
+        if (error instanceof HapStatusError) throw error;
+        this.platform.log.warn(
+          'VeSync write failed for ' +
+            name +
+            ' after ' +
+            (Date.now() - start) +
+            ' ms',
+        );
+        throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      } finally {
+        this.platform.log.debug(
+          'Write ' +
+            name +
+            ' ms=' +
+            (Date.now() - start) +
+            ' success=' +
+            success,
+        );
+        // HAP stores the raw requested percentage after the setter returns.
+        // Publish the normalized level and any successful intermediate steps then.
+        setImmediate(() => {
+          if (this.stopped) return;
+          try {
+            this.updateAllCharacteristics();
+          } catch {
+            this.platform.log.warn('Could not publish reconciled state');
+          }
+          this.schedule(5500, true);
         });
-    }, this.POLLING_INTERVAL_MS);
+      }
+    };
   }
 
-  /**
-   * Stops background polling.
-   * Should be called when the accessory is removed to clean up resources.
-   */
-  public stopPolling(): void {
-    if (this.pollingInterval) {
-      clearInterval(this.pollingInterval);
-      this.pollingInterval = null;
-    }
+  private startPolling() {
+    this.updateAllCharacteristics();
+    this.schedule(this.nextDelay(), false);
+  }
+
+  private nextDelay() {
+    const base = this.POLLING_INTERVAL_MS;
+    const failures = this.device.failureCount;
+    if (failures)
+      return Math.max(
+        base,
+        Math.min(300000, base * 2 ** Math.min(5, failures)),
+      );
+    return this.device.isOn ? base : Math.max(base, 60000);
+  }
+
+  private schedule(delay: number, force: boolean) {
+    if (this.stopped) return;
+    const revision = ++this.revision;
+    if (this.pollingInterval) clearTimeout(this.pollingInterval);
+    this.pollingInterval = setTimeout(
+      async () => {
+        try {
+          await this.device.updateInfo(force);
+          if (!this.stopped && revision === this.revision)
+            this.updateAllCharacteristics();
+        } catch {
+          this.platform.log.warn('Status synchronization failed');
+        } finally {
+          if (revision === this.revision)
+            this.schedule(this.nextDelay(), false);
+        }
+      },
+      Math.max(delay, this.device.quotaDelay),
+    );
+    this.pollingInterval.unref();
+  }
+
+  public stopPolling() {
+    this.stopped = true;
+    if (this.pollingInterval) clearTimeout(this.pollingInterval);
+    this.pollingInterval = null;
   }
 
   /**
@@ -583,11 +636,14 @@ export default class VeSyncAccessory {
         this.platform.Characteristic.CurrentHumidifierDehumidifierState,
       )
       .updateValue(
-        device.isHumidifying
+        !device.isOn
           ? this.platform.Characteristic.CurrentHumidifierDehumidifierState
-              .HUMIDIFYING
-          : this.platform.Characteristic.CurrentHumidifierDehumidifierState
-              .IDLE,
+              .INACTIVE
+          : device.isHumidifying
+            ? this.platform.Characteristic.CurrentHumidifierDehumidifierState
+                .HUMIDIFYING
+            : this.platform.Characteristic.CurrentHumidifierDehumidifierState
+                .IDLE,
       );
 
     this.humidifierService

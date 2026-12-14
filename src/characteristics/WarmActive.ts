@@ -1,4 +1,4 @@
-import { cancelPending } from '../utils/debounce';
+import { settlePending } from '../utils/debounce';
 import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
@@ -15,8 +15,6 @@ import { AccessoryThisType } from '../VeSyncAccessory';
  *
  * Behavior:
  * - Turning off sets warm mist level to 0
- * - Turning on from off state sets to highest level (device limitation - VeSync doesn't have separate on/off)
- * - This may appear like a bug (turning on sets to highest instead of lowest), but it's a VeSync API limitation
  *
  * Note: Uses cached device state from background polling to avoid slow read warnings.
  */
@@ -40,23 +38,18 @@ const characteristic: {
    * - On: Resumes previous level or starts at the lowest level
    */
   set: async function (value: CharacteristicValue) {
-    if (!value) cancelPending(this.device.uuid, ['WarmMistLevel']);
-    return ordered(this.device.uuid, async () => {
-      const boolValue = value == 1;
-
-      if (!boolValue) {
-        // Turning off: set warm mist level to 0
-        await checked(this.device.changeWarmMistLevel(0));
-        this.updateAllCharacteristics();
-      } else if (!this.device.warmEnabled) {
-        // Resume the previous level when available. A companion slider write
-        // selects the final level without first requesting maximum heat.
+    const on = Boolean(value);
+    const action = ordered(this.device.uuid, async () => {
+      if (on && !(await this.device.canEnableHeat())) return;
+      if (!this.device.fresh('warm') || this.device.warmEnabled !== on) {
         await checked(
-          this.device.changeWarmMistLevel(this.device.warmLevel || 1),
+          this.device.changeWarmMistLevel(on ? this.device.warmLevel || 1 : 0),
         );
-        this.updateAllCharacteristics();
       }
+      this.updateAllCharacteristics();
     });
+    if (!on) settlePending(this.device.uuid, ['WarmMistLevel'], action);
+    return action;
   },
 };
 

@@ -56,11 +56,54 @@ export default class VeSyncFan {
   private readonly lock: AsyncLock = new AsyncLock();
   public readonly deviceType: DeviceType;
 
-  /**
-   * Timestamp of the last successful device info update.
-   * Used to implement a 5-second cache to prevent excessive API calls.
-   */
   private lastCheck = 0;
+  private readonly confirmed = new Map<string, number>();
+  private readonly protectedUntil = new Map<string, number>();
+  private failures = 0;
+  private offline = false;
+  public get explicitlyOffline() {
+    return this.offline;
+  }
+  public async canEnableHeat() {
+    if (!this.fresh('power')) await this.updateInfo(true);
+    return this.isOn && this.fresh('power');
+  }
+  public get failureCount() {
+    return this.failures;
+  }
+  public get quotaDelay() {
+    return this.client.quotaDelay || 0;
+  }
+  public get lastSuccessfulRefresh() {
+    return this.lastCheck;
+  }
+
+  // A missing field is not proof that its previous value is still current.
+  public fresh(key: string): boolean {
+    const stamp = this.confirmed.get(key);
+    return stamp !== undefined && Date.now() - stamp < 45000;
+  }
+
+  public invalidate() {
+    this.confirmed.clear();
+  }
+
+  private acknowledge(...keys: string[]) {
+    const now = Date.now();
+    if (keys.includes('mist') || keys.includes('warm'))
+      this.protectedUntil.set('power', now + 5000);
+    for (const key of keys) {
+      this.confirmed.set(key, now);
+      this.protectedUntil.set(key, now + 5000);
+    }
+  }
+
+  private accept(key: string, started: number) {
+    if (started < (this.protectedUntil.get(key) ?? 0)) return false;
+    this.protectedUntil.delete(key);
+    this.confirmed.set(key, started);
+    return true;
+  }
 
   private _displayOn = true;
 
@@ -240,6 +283,8 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.offline = false;
+      this.acknowledge('power');
       this._isOn = power;
       if (!this._isOn) {
         // When turning off, save current target and reset all state to match device behavior.
@@ -249,6 +294,7 @@ export default class VeSyncFan {
           this._lastTargetHumidity = this._targetHumidity;
         }
 
+        this.acknowledge('mist', 'warm', 'display', 'light');
         this._mistLevel = 0;
         this._warmLevel = 0;
         this._warmEnabled = false;
@@ -298,6 +344,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('target');
       this._targetHumidity = level;
     }
 
@@ -337,8 +384,8 @@ export default class VeSyncFan {
       { mode: mode.toString() },
     );
     // Don't change the mode if we are already in that mode
-    if (this._mode == mode) {
-      success = true;
+    if (this._mode == mode && this.fresh('mode')) {
+      return true;
     } else {
       this.client.log.info('Changing Mode to ' + mode);
       success = await this.client.sendCommand(
@@ -348,6 +395,7 @@ export default class VeSyncFan {
       );
     }
     if (success) {
+      this.acknowledge('mode');
       this._mode = mode;
     }
 
@@ -373,6 +421,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('light');
       this._brightnessLevel = brightness;
     }
 
@@ -402,6 +451,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('display');
       this._displayOn = power;
     }
 
@@ -434,6 +484,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('childLock');
       this._childLock = locked;
     }
 
@@ -465,6 +516,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('drying');
       this._autoDrying = enabled;
     }
 
@@ -499,6 +551,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('mist');
       this._mistLevel = mistLevel;
     }
 
@@ -548,6 +601,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('warm');
       this._warmLevel = warmMistLevel;
       if (this._warmLevel == 0) {
         this._warmEnabled = false;
@@ -609,6 +663,7 @@ export default class VeSyncFan {
     );
 
     if (success) {
+      this.acknowledge('light');
       this._brightnessLevel = brightness;
       this._blue = newBlue || this._blue;
       this._green = newGreen || this._green;
@@ -619,129 +674,127 @@ export default class VeSyncFan {
     return success;
   }
 
-  /**
-   * Updates device state from the VeSync API.
-   * Implements a 15-second cache to prevent excessive API calls.
-   * This cache works in conjunction with background polling (30-second interval)
-   * to ensure fresh data while minimizing API load and respecting quota limits.
-   *
-   * Thread-safe: Uses AsyncLock to prevent concurrent updates.
-   *
-   * @throws Error if device is unreachable and showOffWhenDisconnected is false
-   */
-  public async updateInfo(): Promise<void> {
+  // Poll timestamps refer to request start, so a slow response cannot
+  // overwrite a newer command even after its five-second grace period.
+  public async updateInfo(force = false): Promise<void> {
     return this.lock.acquire('update-info', async () => {
+      const started = Date.now();
+      if (!force && started - this.lastCheck < 15000) return;
       try {
-        // 15-second cache prevents excessive API calls
-        // Background polling (30s) ensures cache is refreshed regularly
-        // while respecting VeSync API quota limits
-        if (Date.now() - this.lastCheck < 15 * 1000) {
-          return;
-        }
-
         const data = await this.client.getDeviceInfo(this);
-
         if (
           data === null &&
           this.client.config.options?.showOffWhenDisconnected
         ) {
-          this.resetStateToOff();
-          this.lastCheck = Date.now();
+          this.offline = true;
+          this.invalidate();
+          this.failures++;
+          if (started >= (this.protectedUntil.get('power') ?? 0))
+            this.resetStateToOff();
           return;
         }
-        const result = data?.result?.result;
-        if (
-          !result ||
-          (isNewFormatDevice(this.model)
-            ? result.powerSwitch
-            : result.enabled) == null
-        ) {
-          throw new Error('Incomplete status response');
-        }
-        this.lastCheck = Date.now();
-        this._humidityLevel =
-          (result.humidity as number) ?? this._humidityLevel;
-        // Fields are different on newer models
-        if (isNewFormatDevice(this.model)) {
-          this._targetHumidity =
-            (result.targetHumidity as number) ?? this._targetHumidity;
-          this._displayOn = (result.screenSwitch as boolean) ?? false;
-          this._mode = (result.workMode as Mode) ?? Mode.Auto;
-          this._isOn = (result.powerSwitch as number) === 1;
-          this._targetReached = (result.autoStopState as boolean) ?? false;
-          this._mistLevel = (result.virtualLevel as number) ?? 0;
-        } else {
-          this._targetHumidity =
-            (result.configuration?.auto_target_humidity as number) ??
-            this._targetHumidity;
-          this._displayOn = (result.display as boolean) ?? false;
-          this._mode = (result.mode as Mode) ?? Mode.Auto;
-          this._isOn = (result.enabled as boolean) ?? false;
-          this._targetReached =
-            (result.automatic_stop_reach_target as boolean) ?? false;
-          this._mistLevel = (result.mist_virtual_level as number) ?? 0;
-        }
-
-        // New-format devices (currently just LUH-A603S) return warm mist state
-        // under camelCase keys (warmLevel/warmPower) instead of the old
-        // snake_case ones - reading the wrong keys silently kept warm mist
-        // state stuck at 0/off after every poll, regardless of device state.
-        // Only devices with hasChildLock ever send this field; harmless no-op
-        // (stays false) for devices that don't.
-        this._childLock = (result.childLockSwitch as boolean) ?? false;
-        // Likewise only sent by devices with hasDryingMode
-        this._autoDrying = result.dryingMode?.autoDryingSwitch === 1;
-        this._filterLife =
-          typeof result.filterLifePercent === 'number'
-            ? result.filterLifePercent
-            : undefined;
-        this._waterLacks = isNewFormatDevice(this.model)
-          ? result.waterLacksState === 1
-          : result.water_lacks === true;
-
-        if (isNewFormatDevice(this.model)) {
-          this._warmLevel = (result.warmLevel as number) ?? 0;
-          this._warmEnabled = (result.warmPower as boolean) ?? false;
-        } else {
-          this._warmLevel = (result.warm_level as number) ?? 0;
-          this._warmEnabled = (result.warm_enabled as boolean) ?? false;
-        }
-
-        if (!this._isOn) this._warmEnabled = false;
-        this._brightnessLevel =
-          ((result.night_light_brightness ??
-            result.rgbNightLight?.brightness) as number) ?? 0;
-        // RGB Light Devices Only:
-        this._lightOn = (result.rgbNightLight?.action as string) ?? 'off';
-        this._blue = (result.rgbNightLight?.blue as number) ?? 0;
-        this._green = (result.rgbNightLight?.green as number) ?? 0;
-        this._red = (result.rgbNightLight?.red as number) ?? 0;
-        this._colorMode = (result.rgbNightLight?.colorMode as string) ?? '';
-        this._lightSpeed = (result.rgbNightLight?.speed as number) ?? 0;
-        this._colorSliderLocation =
-          (result.rgbNightLight?.colorSliderLocation as number) ?? 0;
-
-        if (result.rgbNightLight) {
-          const lightJson = {
-            action: this._lightOn,
-            speed: this._lightSpeed,
-            green: this._green,
-            blue: this._blue,
-            red: this._red,
-            brightness: this._brightnessLevel,
-            colorMode: this._colorMode,
-            colorSliderLocation: this._colorSliderLocation,
-          };
-
-          this.client.debugMode.debug(
-            '[GET LIGHT JSON]',
-            JSON.stringify(lightJson),
+        const r = data?.result?.result;
+        if (!r) throw new Error('Missing status');
+        const modern = isNewFormatDevice(this.model);
+        const flag = (v: unknown) =>
+          v === true || v === 1
+            ? true
+            : v === false || v === 0
+              ? false
+              : undefined;
+        const valid = (v: unknown, max = 100): v is number =>
+          typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
+        const power = flag(modern ? r.powerSwitch : r.enabled);
+        if (power === undefined) throw new Error('Missing power status');
+        const accept = (key: string) => this.accept(key, started);
+        if (this.failures)
+          this.client.log.info(
+            'VeSync status refresh recovered after ' +
+              this.failures +
+              ' failed attempts',
           );
+        else if (!this.lastCheck)
+          this.client.log.debug('Initial status refresh succeeded');
+        this.offline = false;
+        this.lastCheck = Date.now();
+        this.failures = 0;
+        if (valid(r.humidity)) this._humidityLevel = r.humidity;
+        const target = modern
+          ? r.targetHumidity
+          : r.configuration?.auto_target_humidity;
+        if (valid(target) && target > 0 && accept('target'))
+          this._targetHumidity = target;
+        const water = flag(modern ? r.waterLacksState : r.water_lacks);
+        if (water !== undefined) this._waterLacks = water;
+        if (valid(r.filterLifePercent)) this._filterLife = r.filterLifePercent;
+        const lock = flag(r.childLockSwitch);
+        if (lock !== undefined && accept('childLock')) this._childLock = lock;
+        const drying = flag(r.dryingMode?.autoDryingSwitch);
+        if (drying !== undefined && accept('drying')) this._autoDrying = drying;
+
+        // Do not combine a pre-command power snapshot with dependent controls.
+        if (accept('power')) this._isOn = power;
+        else if (power !== this._isOn) return;
+        const mode = modern ? r.workMode : r.mode;
+        if (Object.values(Mode).includes(mode as Mode) && accept('mode'))
+          this._mode = mode as Mode;
+        const reached = flag(
+          modern ? r.autoStopState : r.automatic_stop_reach_target,
+        );
+        if (reached !== undefined) this._targetReached = reached;
+        if (!power) {
+          this.resetStateToOff();
+          return;
         }
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const screen = flag(modern ? r.screenSwitch : r.display);
+        if (screen !== undefined && accept('display')) this._displayOn = screen;
+        const mist = modern ? r.virtualLevel : r.mist_virtual_level;
+        if (
+          valid(mist, this.deviceType.mistLevels) &&
+          Number.isInteger(mist) &&
+          accept('mist')
+        )
+          this._mistLevel = mist;
+        const warm = modern ? r.warmLevel : r.warm_level;
+        const enabled = flag(modern ? r.warmPower : r.warm_enabled);
+        if (started >= (this.protectedUntil.get('warm') ?? 0)) {
+          const levelValid =
+            valid(warm, this.deviceType.warmMistLevels ?? 0) &&
+            Number.isInteger(warm);
+          if (levelValid) this._warmLevel = warm;
+          if (enabled !== undefined) this._warmEnabled = enabled;
+          if (levelValid && enabled !== undefined) accept('warm');
+        }
+        const light = r.rgbNightLight;
+        const brightness = r.night_light_brightness ?? light?.brightness;
+        if (started >= (this.protectedUntil.get('light') ?? 0)) {
+          if (valid(brightness)) this._brightnessLevel = brightness;
+          if (light?.action === 'on' || light?.action === 'off')
+            this._lightOn = light.action;
+          if (valid(light?.blue, 255)) this._blue = light.blue;
+          if (valid(light?.red, 255)) this._red = light.red;
+          if (valid(light?.green, 255)) this._green = light.green;
+          if (typeof light?.colorMode === 'string')
+            this._colorMode = light.colorMode;
+          if (valid(light?.speed)) this._lightSpeed = light.speed;
+          if (valid(light?.colorSliderLocation, 360))
+            this._colorSliderLocation = light.colorSliderLocation;
+        }
+      } catch (err) {
+        this.failures++;
+        this.invalidate();
         this.client.log.error(
-          'Status refresh failed, retaining last readings: ' + message,
+          'Status refresh failed, retaining readings: ' +
+            (err instanceof Error ? err.message : 'request error'),
+        );
+      } finally {
+        this.client.log.debug(
+          'Status refresh ms=' +
+            (Date.now() - started) +
+            ' failures=' +
+            this.failures +
+            ' ageMs=' +
+            (this.lastCheck ? Date.now() - this.lastCheck : 'unknown'),
         );
       }
     });

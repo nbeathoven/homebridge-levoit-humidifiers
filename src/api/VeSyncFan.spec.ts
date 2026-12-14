@@ -262,6 +262,10 @@ describe('VeSyncFan.changeMode', () => {
     const { calls } = stubSendCommand(client);
     const fan = createFan(client, CLASSIC_300S, { mode: Mode.Sleep });
 
+    stubGetDeviceInfo(client, {
+      result: { result: { enabled: true, mode: 'sleep' } },
+    });
+    await fan.updateInfo();
     const success = await fan.changeMode(Mode.Sleep);
 
     assert.equal(success, true);
@@ -626,8 +630,9 @@ describe('VeSyncFan.updateInfo', () => {
 
     await fan.updateInfo();
 
-    assert.equal(fan.warmLevel, 0);
-    assert.equal(fan.warmEnabled, false);
+    // Missing old-format fields preserve the previous reading.
+    assert.equal(fan.warmLevel, 3);
+    assert.equal(fan.warmEnabled, true);
   });
 });
 
@@ -736,6 +741,8 @@ describe('HomeKit write reliability', () => {
   it('coalesces the same slider while preserving independent mist and warm changes', async () => {
     const client = createClient();
     const fan = createFan(client, LV600S_OLD);
+    stubGetDeviceInfo(client, { result: { result: { enabled: true } } });
+    await fan.updateInfo();
     const { calls } = stubSendCommand(client);
     await Promise.all([
       control(fan, Mist, 33),
@@ -749,6 +756,8 @@ describe('HomeKit write reliability', () => {
   it('reserves off for zero on both sliders', async () => {
     const client = createClient();
     const fan = createFan(client, LV600S_OLD);
+    stubGetDeviceInfo(client, { result: { result: { enabled: true } } });
+    await fan.updateInfo();
     stubSendCommand(client);
     await Promise.all([control(fan, Mist, 1), control(fan, Warm, 16)]);
     assert.equal(fan.mistLevel, 1);
@@ -770,7 +779,7 @@ describe('HomeKit write reliability', () => {
     const client = createClient();
     const fan = createFan(client, LV600S_OLD);
     const { calls } = stubSendCommand(client);
-    const pending = assert.rejects(control(fan, Mist, 89), /Superseded/);
+    const pending = control(fan, Mist, 89);
     await control(fan, Active, 0);
     await pending;
     assert.equal(calls.length, 1);
@@ -834,6 +843,7 @@ describe('Cloud failures', () => {
       { code: 0, result: { list: [{}] } },
     ]) {
       Object.assign(client, {
+        quotaUntil: 0,
         ensureValidToken: async () => {},
         api: { post: async () => ({ data }) },
       });
@@ -843,6 +853,7 @@ describe('Cloud failures', () => {
       clearTimeout(platform.retry);
     }
     Object.assign(client, {
+      quotaUntil: 0,
       api: { post: async () => ({ data: { code: 0, result: { list: [] } } }) },
     });
     await platform.discoverDevices();
@@ -959,4 +970,364 @@ it('restores a legacy accessory with both percentage sliders and no persisted cl
   } finally {
     for (const device of platform.registeredDevices) device.stopPolling();
   }
+});
+
+async function integrationFixture() {
+  const runtime = '../../node_modules/homebridge/dist/api';
+  const { HomebridgeAPI } = await import(runtime);
+  const api = new HomebridgeAPI();
+  const config = {
+    platform: 'LevoitHumidifiers',
+    email: 'mock',
+    password: 'mock',
+    options: {},
+    accessories: { mist: true, warm_mist: true },
+  };
+  const platform = new Platform(NOOP_LOGGER, config, api);
+  const uuid = api.hap.uuid.generate('integration');
+  const a = new api.platformAccessory('Test', uuid);
+  const C = api.hap.Characteristic;
+  const client = createClient({ options: { showOffWhenDisconnected: true } });
+  const device = createFan(client, LV600S_OLD, { uuid });
+  const { calls } = stubSendCommand(client);
+  stubGetDeviceInfo(client, {
+    result: {
+      result: {
+        enabled: true,
+        humidity: 46,
+        mode: 'manual',
+        mist_virtual_level: 5,
+        warm_enabled: true,
+        warm_level: 2,
+        configuration: { auto_target_humidity: 50 },
+      },
+    },
+  });
+  platform.configureAccessory(a);
+  Object.assign(platform, {
+    client: {
+      startSession: async () => true,
+      getDevices: async () => [device],
+    },
+  });
+  await platform.discoverDevices();
+  const mist = a.getService('Mist'),
+    warm = a.getService('Warm Mist');
+  const bridge = platform.registeredDevices[0];
+  return {
+    device,
+    client,
+    calls,
+    bridge,
+    power: mist.getCharacteristic(C.On),
+    speed: mist.getCharacteristic(C.RotationSpeed),
+    heat: warm.getCharacteristic(C.On),
+    ws: warm.getCharacteristic(C.RotationSpeed),
+    current: a
+      .getService('Humidifier')
+      .getCharacteristic(C.CurrentHumidifierDehumidifierState),
+  };
+}
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+describe('Homebridge HAP write integration', () => {
+  for (const isWarm of [true, false])
+    for (const sliderFirst of [true, false]) {
+      it(
+        'acknowledges paired off writes once, warm=' +
+          isWarm +
+          ' sliderFirst=' +
+          sliderFirst,
+        async () => {
+          const f = await integrationFixture();
+          try {
+            const speed = isWarm ? f.ws : f.speed;
+            const power = isWarm ? f.heat : f.power;
+            const slider = () => speed.handleSetRequest(0, undefined);
+            const button = () => power.handleSetRequest(false, undefined);
+            await Promise.all(
+              sliderFirst ? [slider(), button()] : [button(), slider()],
+            );
+            await flush();
+            assert.equal(f.calls.length, 1);
+            assert.equal(power.value, false);
+            assert.equal(speed.value, 0);
+            if (!isWarm) assert.equal(f.current.value, 0);
+          } finally {
+            f.bridge.stopPolling();
+          }
+        },
+      );
+    }
+  it('normalizes slider percentages after HAP commits raw input', async () => {
+    const f = await integrationFixture();
+    try {
+      await Promise.all([
+        f.speed.handleSetRequest(5),
+        f.ws.handleSetRequest(10),
+      ]);
+      await flush();
+      assert.equal(f.speed.value, 11);
+      assert.equal(f.ws.value, 33);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+  it('keeps heat off while main power is off', async () => {
+    const f = await integrationFixture();
+    try {
+      await f.power.handleSetRequest(false);
+      await Promise.all([
+        f.heat.handleSetRequest(true),
+        f.ws.handleSetRequest(67),
+      ]);
+      await flush();
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.heat.value, false);
+      assert.equal(f.ws.value, 0);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+  it('publishes successful power-on when the second step fails', async () => {
+    const f = await integrationFixture();
+    try {
+      await f.power.handleSetRequest(false);
+      f.client.sendCommand = async (_, method) =>
+        method === BypassMethod.SWITCH;
+      await assert.rejects(f.speed.handleSetRequest(89), (e) => e === -70402);
+      await flush();
+      assert.equal(f.power.value, true);
+      assert.equal(f.speed.value, 0);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+  it('sends explicit off even if offline display already says off', async () => {
+    const f = await integrationFixture();
+    try {
+      stubGetDeviceInfo(f.client, null);
+      await f.device.updateInfo(true);
+      await f.power.handleSetRequest(false);
+      assert.equal(f.calls.length, 1);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+});
+
+describe('Status reconciliation', () => {
+  it('protects a recent write, then respects external changes after grace', async () => {
+    const client = createClient();
+    const fan = createFan(client, LV600S_OLD);
+    stubSendCommand(client);
+    await fan.changeMistLevel(8);
+    stubGetDeviceInfo(client, {
+      result: {
+        result: { enabled: true, mist_virtual_level: 5, humidity: 51 },
+      },
+    });
+    await fan.updateInfo(true);
+    assert.equal(fan.mistLevel, 8);
+    assert.equal(fan.humidityLevel, 51);
+    const clock = Date.now,
+      start = Date.now();
+    try {
+      Date.now = () => start + 6000;
+      await fan.updateInfo(true);
+      assert.equal(fan.mistLevel, 5);
+    } finally {
+      Date.now = clock;
+    }
+  });
+  it('preserves valid telemetry when fields are absent or invalid', async () => {
+    const client = createClient(),
+      fan = createFan(client, LV600S_OLD);
+    stubGetDeviceInfo(client, {
+      result: {
+        result: {
+          enabled: true,
+          humidity: 49,
+          warm_level: 2,
+          warm_enabled: true,
+          mist_virtual_level: 5,
+          water_lacks: true,
+          display: true,
+        },
+      },
+    });
+    await fan.updateInfo(true);
+    stubGetDeviceInfo(client, {
+      result: {
+        result: { enabled: true, humidity: 200, mist_virtual_level: -1 },
+      },
+    });
+    await fan.updateInfo(true);
+    assert.deepEqual(
+      [
+        fan.humidityLevel,
+        fan.warmLevel,
+        fan.warmEnabled,
+        fan.mistLevel,
+        fan.waterLacks,
+        fan.displayOn,
+      ],
+      [49, 2, true, 5, true, true],
+    );
+  });
+  it('suppresses cloud calls during quota cooldown', async () => {
+    const client = createClient();
+    let calls = 0;
+    Object.assign(client, {
+      ensureValidToken: async () => {},
+      api: {
+        post: async () => {
+          calls++;
+          return { data: { code: -16906086 } };
+        },
+      },
+    });
+    await assert.rejects(client.getDevices(), /quota exceeded/);
+    await assert.rejects(client.getDevices(), /cooldown/);
+    assert.equal(calls, 1);
+    assert.ok(client.quotaDelay > 0);
+  });
+  it('expires opaque tokens using a fixed issue time', () => {
+    const c = createClient();
+    Object.assign(c, {
+      token: 'opaque',
+      sessionStarted: Date.now() - 26 * 86400000,
+    });
+    assert.equal(
+      (c as unknown as { isTokenValid(): boolean }).isTokenValid(),
+      false,
+    );
+  });
+});
+
+describe('Scheduling and recovery', () => {
+  it('prioritizes a write ahead of a waiting poll and gives polling a tighter timeout', async () => {
+    const client = createClient(),
+      fan = createFan(client, LV600S_OLD);
+    const order: string[] = [];
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    Object.assign(client, {
+      ensureValidToken: async () => {},
+      api: {
+        post: async (
+          _path: string,
+          _body: unknown,
+          config: { timeout: number },
+        ) => {
+          assert.ok(config.timeout <= 2200);
+          order.push('read');
+          await blocked;
+          return { data: { code: 0, result: { result: { enabled: true } } } };
+        },
+        put: async () => {
+          order.push('command');
+          return { data: { code: 0 } };
+        },
+      },
+    });
+    const first = client.getDeviceInfo(fan);
+    const waiting = client.getDeviceInfo(fan);
+    const action = fan.setPower(false);
+    release();
+    await Promise.all([first, waiting, action]);
+    assert.deepEqual(order, ['read', 'command', 'read']);
+  });
+  it('backs off after errors, then returns to normal polling and schedules a post-write check', async () => {
+    const f = await integrationFixture();
+    const monitor = f.bridge as unknown as {
+      nextDelay(): number;
+      pollingInterval: { _idleTimeout: number };
+    };
+    try {
+      assert.equal(monitor.nextDelay(), 30000);
+      f.client.getDeviceInfo = async () => {
+        throw Error('mock timeout');
+      };
+      await f.device.updateInfo(true);
+      assert.equal(monitor.nextDelay(), 60000);
+      await f.device.updateInfo(true);
+      assert.equal(monitor.nextDelay(), 120000);
+      stubGetDeviceInfo(f.client, { result: { result: { enabled: true } } });
+      await f.device.updateInfo(true);
+      assert.equal(monitor.nextDelay(), 30000);
+      await f.power.handleSetRequest(false);
+      await flush();
+      assert.equal(monitor.pollingInterval._idleTimeout, 5500);
+      assert.equal(monitor.nextDelay(), 60000);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+  it('retries one failed accessory without loading the healthy one twice', async () => {
+    const runtime = '../../node_modules/homebridge/dist/api';
+    const { HomebridgeAPI } = await import(runtime);
+    const api = new HomebridgeAPI();
+    const platform = new Platform(
+      NOOP_LOGGER,
+      { platform: 'LevoitHumidifiers', email: 'dummy', password: 'dummy' },
+      api,
+    );
+    const client = createClient();
+    const fans = ['one', 'two'].map((name) => {
+      const uuid = api.hap.uuid.generate(name);
+      platform.configureAccessory(new api.platformAccessory(name, uuid));
+      return createFan(client, LV600S_OLD, { uuid });
+    });
+    let failed = true;
+    client.getDeviceInfo = async (fan) => {
+      if (fan === fans[1] && failed) throw Error('simulated startup failure');
+      return {
+        result: {
+          result: { enabled: true, humidity: 42, mist_virtual_level: 5 },
+        },
+      };
+    };
+    Object.assign(platform, {
+      client: { startSession: async () => true, getDevices: async () => fans },
+    });
+    try {
+      await platform.discoverDevices();
+      assert.equal(platform.registeredDevices.length, 1);
+      const timers = (
+        platform as unknown as { retries: Map<string, NodeJS.Timeout> }
+      ).retries;
+      const timer = timers.get(fans[1].uuid)!;
+      assert.ok(timer);
+      failed = false;
+      const retry = (timer as unknown as { _onTimeout: () => void })._onTimeout;
+      clearTimeout(timer);
+      retry();
+      await flush();
+      assert.equal(platform.registeredDevices.length, 2);
+      assert.equal(timers.size, 0);
+    } finally {
+      api.emit('shutdown');
+    }
+  });
+  it('reports an actual rejected off operation to both waiting callers', async () => {
+    const f = await integrationFixture();
+    try {
+      const { calls } = stubSendCommand(f.client, false);
+      const pair = await Promise.allSettled([
+        f.speed.handleSetRequest(0),
+        f.power.handleSetRequest(false),
+      ]);
+      assert.equal(calls.length, 1);
+      assert.deepEqual(
+        pair.map((r) => r.status === 'rejected' && r.reason),
+        [-70402, -70402],
+      );
+      assert.equal(f.device.isOn, true);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
 });

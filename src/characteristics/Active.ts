@@ -1,4 +1,4 @@
-import { cancelPending } from '../utils/debounce';
+import { settlePending } from '../utils/debounce';
 import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
@@ -36,23 +36,20 @@ const characteristic: {
    * Immediately updates all HomeKit characteristics to reflect the new state.
    */
   set: async function (value: CharacteristicValue) {
-    if (!value)
-      cancelPending(this.device.uuid, [
-        'MistLevel',
-        'WarmMistLevel',
-        'TargetHumidity',
-      ]);
-    return ordered(this.device.uuid, async () => {
-      const boolValue = value == 1;
-
-      // Only update if state is changing
-      if (boolValue !== this.device.isOn) {
-        await checked(this.device.setPower(boolValue));
-
-        // Update all characteristics immediately to reflect new state
-        this.updateAllCharacteristics();
+    const on = Boolean(value);
+    const action = ordered(this.device.uuid, async () => {
+      if (on !== this.device.isOn || !this.device.fresh('power')) {
+        await checked(this.device.setPower(on));
       }
+      this.updateAllCharacteristics();
     });
+    if (!on)
+      settlePending(
+        this.device.uuid,
+        ['MistLevel', 'WarmMistLevel', 'TargetHumidity'],
+        action,
+      );
+    return action;
   },
 };
 

@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { writeSignal } from '../utils/write';
 import axios, { AxiosInstance } from 'axios';
 import { Logger, PlatformConfig } from 'homebridge';
@@ -137,8 +138,6 @@ function stableTerminalId(): string {
   );
 }
 
-const lock = new AsyncLock();
-
 /**
  * Decodes JWT timestamps (issued at, expires at) from a token.
  * Best-effort decoder with no signature verification.
@@ -265,6 +264,39 @@ export default class VeSync {
   private api?: AxiosInstance;
   private accountId?: string;
   private token?: string;
+  private sessionStarted = Date.now();
+  private readonly lock = new AsyncLock();
+  private quotaUntil = 0;
+  private quotaWait = 0;
+  public get quotaDelay() {
+    return Math.max(0, this.quotaUntil - Date.now());
+  }
+
+  private request<T>(work: () => Promise<T>, interactive = false): Promise<T> {
+    // Bind async context before entering the queue to retain the right
+    // command's deadline even when a background poll releases the lock.
+    const queued = Date.now();
+    return this.lock.acquire(
+      'api-call',
+      AsyncResource.bind(async () => {
+        const start = Date.now();
+        if (this.quotaDelay) throw new Error('VeSync quota cooldown');
+        try {
+          return await work();
+        } finally {
+          this.log.debug(
+            'VeSync ' +
+              (interactive ? 'command' : 'read') +
+              ' waitMs=' +
+              (start - queued) +
+              ' durationMs=' +
+              (Date.now() - start),
+          );
+        }
+      }),
+      { skipQueue: interactive },
+    );
+  }
 
   /**
    * Dynamic baseURL; starts from config/country and may flip on cross-region detection.
@@ -502,8 +534,17 @@ export default class VeSync {
       }
 
       // Also protect against extremely old tokens if exp is missing
-      const issuedMs = session.issuedAt ?? (iat ? iat * 1000 : now);
-      if (now - issuedMs > this.TOKEN_MAX_AGE_MS * 1.5) {
+      const stored = session.issuedAt;
+      const issuedMs = iat
+        ? iat * 1000
+        : stored
+          ? stored < 1e12
+            ? stored * 1000
+            : stored
+          : session.lastValidatedAt;
+      if (!Number.isFinite(issuedMs) || issuedMs > now + 60000) return null;
+      session.issuedAt = issuedMs;
+      if (now - issuedMs > this.TOKEN_MAX_AGE_MS) {
         this.debugMode.debug(
           '[SESSION]',
           'Persisted token appears too old, ignoring.',
@@ -544,7 +585,7 @@ export default class VeSync {
         baseURL: this.baseURL,
         region: this.region,
         username: this.email,
-        issuedAt: iat ?? null,
+        issuedAt: iat ? iat * 1000 : this.sessionStarted,
         expiresAt: exp ?? null,
         lastValidatedAt: Date.now(),
       };
@@ -597,7 +638,7 @@ export default class VeSync {
     // If no exp claim, check against max age (25 days)
     // We use iat from JWT or fall back to a conservative estimate
     if (!exp) {
-      const issuedMs = iat ? iat * 1000 : now - this.TOKEN_MAX_AGE_MS;
+      const issuedMs = iat ? iat * 1000 : this.sessionStarted;
       if (now - issuedMs > this.TOKEN_MAX_AGE_MS) {
         this.debugMode.debug('[TOKEN]', 'Token appears too old (no exp claim)');
         return false;
@@ -726,7 +767,10 @@ export default class VeSync {
     responseCode: number | undefined,
     responseMsg: string | undefined,
   ): boolean {
+    if (responseCode === 0) this.quotaWait = 0;
     if (responseCode === QUOTA_EXCEEDED_CODE) {
+      this.quotaWait = Math.min(3600000, Math.max(300000, this.quotaWait * 2));
+      this.quotaUntil = Date.now() + this.quotaWait;
       this.log.warn(
         'VeSync API daily quota exceeded. The quota formula is "3200 + 1500 * user owned device number".',
       );
@@ -779,7 +823,7 @@ export default class VeSync {
     body = {},
   ): Promise<boolean> {
     const signal = writeSignal();
-    return lock.acquire('api-call', async () => {
+    return this.request(async () => {
       if (signal?.aborted) throw new Error('VeSync request expired');
       if (!this.api) {
         throw new Error('The user is not logged in!');
@@ -803,6 +847,8 @@ export default class VeSync {
         { signal },
       );
 
+      if (this.handleQuotaExceeded(response.data?.code, response.data?.msg))
+        throw new Error('VeSync quota exceeded');
       const offlineResult = this.handleDeviceOffline(response.data?.msg, false);
       if (offlineResult !== undefined) {
         return offlineResult;
@@ -835,7 +881,7 @@ export default class VeSync {
       }
 
       return isSuccess;
-    });
+    }, true);
   }
 
   /**
@@ -850,7 +896,7 @@ export default class VeSync {
   public async getDeviceInfo(
     fan: VeSyncFan,
   ): Promise<DeviceInfoResponse | null> {
-    return lock.acquire('api-call', async () => {
+    return this.request(async () => {
       if (!this.api) {
         throw new Error('The user is not logged in!');
       }
@@ -859,11 +905,18 @@ export default class VeSync {
 
       this.debugMode.debug('[GET DEVICE INFO]', 'Getting device info...');
 
-      const response = await this.api.post('cloud/v2/deviceManaged/bypassV2', {
-        ...this.generateV2Body(fan, BypassMethod.STATUS),
-        ...this.generateDetailBody(),
-        ...this.generateBody(true),
-      });
+      const response = await this.api.post(
+        'cloud/v2/deviceManaged/bypassV2',
+        {
+          ...this.generateV2Body(fan, BypassMethod.STATUS),
+          ...this.generateDetailBody(),
+          ...this.generateBody(true),
+        },
+        {
+          timeout: Math.min(this.AXIOS_OPTIONS().timeout, 2200),
+          signal: AbortSignal.timeout(2500),
+        },
+      );
 
       this.debugMode.debug('[DEVICE INFO]', String(response.data?.code));
 
@@ -905,6 +958,7 @@ export default class VeSync {
     const session = await this.loadSessionFromDisk();
     if (session) {
       this.debugMode.debug('[SESSION]', 'Reusing persisted VeSync session.');
+      this.sessionStarted = session.issuedAt ?? session.lastValidatedAt;
       this.token = session.token;
       this.accountId = session.accountId;
       this.countryCode = (
@@ -962,7 +1016,7 @@ export default class VeSync {
    * @throws Error if email/password are missing
    */
   private async login(): Promise<boolean> {
-    return lock.acquire('auth-call', async () => {
+    return this.lock.acquire('auth-call', async () => {
       if (!this.email || !this.password) {
         throw new Error('Email and password are required');
       }
@@ -1091,6 +1145,7 @@ export default class VeSync {
       this.debugMode.debug('[LOGIN]', 'Authentication was successful');
 
       this.accountId = accountID;
+      this.sessionStarted = Date.now();
       this.token = token;
 
       if (!this.token) {
@@ -1249,7 +1304,7 @@ export default class VeSync {
    * @returns Array of VeSyncFan instances for supported devices
    */
   public async getDevices(): Promise<VeSyncFan[]> {
-    return lock.acquire('api-call', async () => {
+    return this.request(async () => {
       if (!this.api) {
         this.log.error('The user is not logged in!');
         throw new Error('VeSync API unavailable');

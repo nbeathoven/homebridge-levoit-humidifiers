@@ -11,7 +11,8 @@ import { AccessoryThisType } from '../VeSyncAccessory';
  * Indicates whether the humidifier is currently humidifying or idle.
  *
  * Returns:
- * - IDLE: Device is off, target reached, or in Manual mode
+ * - INACTIVE: Device is off
+ * - IDLE: Target reached, or in Manual mode
  * - HUMIDIFYING: Device is on and actively humidifying (in Auto/Humidity/Sleep mode)
  *
  * Note: Uses cached device state from background polling to avoid slow read warnings.
@@ -25,10 +26,10 @@ const characteristic: {
    */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
     // Use cached state - background polling keeps this fresh
-    const { HUMIDIFYING, IDLE } =
+    const { HUMIDIFYING, IDLE, INACTIVE } =
       this.platform.Characteristic.CurrentHumidifierDehumidifierState;
 
-    // Idle when off, target reached, or in Manual / Fan mode
+    if (!this.device.isOn) return INACTIVE;
     return this.device.isHumidifying ? HUMIDIFYING : IDLE;
   },
 };
