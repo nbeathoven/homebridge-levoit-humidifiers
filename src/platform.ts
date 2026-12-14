@@ -18,7 +18,6 @@ import VeSync from './api/VeSync';
 
 export interface VeSyncContext {
   name: string;
-  device: VeSyncFan;
 }
 
 export type VeSyncPlatformAccessory = PlatformAccessory<VeSyncContext>;
@@ -39,6 +38,7 @@ export default class Platform implements DynamicPlatformPlugin {
 
   public readonly debugger: DebugMode;
   private readonly client: VeSync;
+  private retry?: NodeJS.Timeout;
 
   constructor(
     public readonly log: Logger,
@@ -78,6 +78,10 @@ export default class Platform implements DynamicPlatformPlugin {
       sessionPath,
     );
 
+    this.api.on('shutdown', () => {
+      clearTimeout(this.retry);
+      for (const accessory of this.registeredDevices) accessory.stopPolling();
+    });
     this.api.on('didFinishLaunching', () => {
       this.discoverDevices();
     });
@@ -89,6 +93,7 @@ export default class Platform implements DynamicPlatformPlugin {
    */
   configureAccessory(accessory: PlatformAccessory<UnknownContext>) {
     this.log.info('Loading accessory from cache:', accessory.displayName);
+    accessory.context = { name: accessory.displayName };
     this.cachedAccessories.push(accessory as VeSyncPlatformAccessory);
   }
 
@@ -104,22 +109,9 @@ export default class Platform implements DynamicPlatformPlugin {
    * 5. Removes accessories for devices that no longer exist
    */
   async discoverDevices() {
+    clearTimeout(this.retry);
     const { email, password } = this.config ?? {};
     if (!email || !password) {
-      // If credentials are missing, remove all cached accessories
-      if (this.cachedAccessories.length > 0) {
-        this.debugger.debug(
-          '[PLATFORM]',
-          'Removing cached accessories because the email and password are not set (Count:',
-          `${this.cachedAccessories.length})`,
-        );
-        this.api.unregisterPlatformAccessories(
-          PLUGIN_NAME,
-          PLATFORM_NAME,
-          this.cachedAccessories,
-        );
-      }
-
       this.log.error('The email and password are not correct!');
       return;
     }
@@ -128,12 +120,7 @@ export default class Platform implements DynamicPlatformPlugin {
       this.log.info('Connecting to the VeSync servers...');
       const ok = await this.client.startSession();
 
-      if (!ok) {
-        this.log.error(
-          'VeSync login failed – enable debug mode and check logs for [LOGIN]/[SESSION] messages.',
-        );
-        return;
-      }
+      if (!ok) throw new Error('VeSync login failed');
 
       this.log.info('Discovering devices...');
 
@@ -148,7 +135,12 @@ export default class Platform implements DynamicPlatformPlugin {
       this.checkOldDevices(loadedDeviceUUIDs);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      this.log.error('Unexpected error during device discovery:', message);
+      this.log.error(
+        'Discovery failed, retaining accessories and retrying in 5 minutes:',
+        message,
+      );
+      this.retry = setTimeout(() => this.discoverDevices(), 300000);
+      this.retry.unref();
     }
   }
 
@@ -176,14 +168,11 @@ export default class Platform implements DynamicPlatformPlugin {
           existingAccessory.displayName,
         );
 
-        existingAccessory.context = {
-          name,
-          device,
-        };
+        existingAccessory.context = { name };
 
         // Create VeSyncAccessory instance (starts background polling)
         this.registeredDevices.push(
-          new VeSyncAccessory(this, existingAccessory),
+          new VeSyncAccessory(this, existingAccessory, device),
         );
 
         return;
@@ -195,13 +184,10 @@ export default class Platform implements DynamicPlatformPlugin {
         name,
         uuid,
       );
-      accessory.context = {
-        name,
-        device,
-      };
+      accessory.context = { name };
 
       // Create VeSyncAccessory instance (starts background polling) and register with Homebridge
-      this.registeredDevices.push(new VeSyncAccessory(this, accessory));
+      this.registeredDevices.push(new VeSyncAccessory(this, accessory, device));
       return this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
         accessory,
       ]);
@@ -219,14 +205,10 @@ export default class Platform implements DynamicPlatformPlugin {
    * Compares cached accessories against currently registered devices
    * and unregisters any that are no longer present.
    *
-   * Note: When accessories are unregistered, their polling intervals
-   * will be cleaned up automatically when the VeSyncAccessory instances
-   * are garbage collected.
-   *
    * @param loadedDeviceUUIDs - Set of UUIDs for devices that were successfully loaded
    */
   private checkOldDevices(loadedDeviceUUIDs: Set<string>) {
-    this.cachedAccessories.forEach((accessory) => {
+    [...this.cachedAccessories].forEach((accessory) => {
       const exists = loadedDeviceUUIDs.has(accessory.UUID);
 
       if (!exists) {

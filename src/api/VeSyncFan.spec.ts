@@ -1,3 +1,10 @@
+import Mist from '../characteristics/MistLevel';
+import Warm from '../characteristics/WarmMistLevel';
+import Active from '../characteristics/Active';
+import { boundedWrite, writeSignal } from '../utils/write';
+import Platform from '../platform';
+import type { AxiosInstance } from 'axios';
+
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Logger, PlatformConfig } from 'homebridge';
@@ -713,4 +720,229 @@ describe('VeSyncFan.updateInfo water and filter status (#124)', () => {
     assert.equal(fan.waterLacks, true);
     assert.equal(fan.filterLife, undefined);
   });
+});
+
+function control(fan: VeSyncFan, handler: typeof Mist, value: number) {
+  return Promise.resolve(
+    handler.set.call(
+      { device: fan, updateAllCharacteristics() {} },
+      value,
+      undefined,
+    ),
+  );
+}
+
+describe('HomeKit write reliability', () => {
+  it('coalesces the same slider while preserving independent mist and warm changes', async () => {
+    const client = createClient();
+    const fan = createFan(client, LV600S_OLD);
+    const { calls } = stubSendCommand(client);
+    await Promise.all([
+      control(fan, Mist, 33),
+      control(fan, Mist, 89),
+      control(fan, Warm, 67),
+    ]);
+    assert.equal(fan.mistLevel, 8);
+    assert.equal(fan.warmLevel, 2);
+    assert.equal(calls.length, 2);
+  });
+  it('reserves off for zero on both sliders', async () => {
+    const client = createClient();
+    const fan = createFan(client, LV600S_OLD);
+    stubSendCommand(client);
+    await Promise.all([control(fan, Mist, 1), control(fan, Warm, 16)]);
+    assert.equal(fan.mistLevel, 1);
+    assert.equal(fan.warmLevel, 1);
+    assert.equal(fan.isOn, true);
+    await control(fan, Mist, 0);
+    assert.equal(fan.isOn, false);
+    assert.equal(fan.warmEnabled, false);
+  });
+  it('surfaces negative acknowledgments without fabricating an off state', async () => {
+    const client = createClient({ options: { showOffWhenDisconnected: true } });
+    const fan = createFan(client, LV600S_OLD);
+    stubSendCommand(client, false);
+    await assert.rejects(control(fan, Mist, 89), /rejected/);
+    await assert.rejects(control(fan, Active, 0), /rejected/);
+    assert.equal(fan.isOn, true);
+  });
+  it('cancels pending mist when the user switches off', async () => {
+    const client = createClient();
+    const fan = createFan(client, LV600S_OLD);
+    const { calls } = stubSendCommand(client);
+    const pending = assert.rejects(control(fan, Mist, 89), /Superseded/);
+    await control(fan, Active, 0);
+    await pending;
+    assert.equal(calls.length, 1);
+    assert.equal(fan.isOn, false);
+  });
+  it('aborts on the overall write deadline', async () => {
+    let signal: AbortSignal | undefined;
+    const set = boundedWrite(async () => {
+      signal = writeSignal();
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener('abort', () => resolve()),
+      );
+    }, 20);
+    await assert.rejects(set(true, undefined), /deadline/);
+    assert.ok(signal?.aborted);
+  });
+  it('retains readings on transient errors and clears warm state on confirmed offline', async () => {
+    const client = createClient({ options: { showOffWhenDisconnected: true } });
+    const fan = createFan(client, LV600S_OLD, {
+      humidity: 49,
+      mistLevel: 5,
+      warmEnabled: true,
+      warmLevel: 2,
+    });
+    client.getDeviceInfo = async () => {
+      throw new Error('timeout');
+    };
+    await fan.updateInfo();
+    assert.equal(fan.humidityLevel, 49);
+    assert.equal(fan.mistLevel, 5);
+    assert.equal(fan.isOn, true);
+    stubGetDeviceInfo(client, null);
+    await fan.updateInfo();
+    assert.equal(fan.isOn, false);
+    assert.equal(fan.warmEnabled, false);
+    assert.equal(fan.humidityLevel, 49);
+  });
+});
+
+describe('Cloud failures', () => {
+  it('never removes cached accessories on unsuccessful discovery', async () => {
+    const client = createClient();
+    client.startSession = async () => true;
+    let removed = 0;
+    const platform = Object.assign(Object.create(Platform.prototype), {
+      client,
+      config: { email: 'test', password: 'test' },
+      log: NOOP_LOGGER,
+      cachedAccessories: [{ UUID: 'a' }, { UUID: 'b' }],
+      api: {
+        unregisterPlatformAccessories() {
+          removed++;
+        },
+      },
+    });
+    for (const data of [
+      { code: -1 },
+      { code: -16906086 },
+      { code: 0, result: {} },
+      { code: 0, result: { list: [], total: 1 } },
+      { code: 0, result: { list: [{}] } },
+    ]) {
+      Object.assign(client, {
+        ensureValidToken: async () => {},
+        api: { post: async () => ({ data }) },
+      });
+      await platform.discoverDevices();
+      assert.equal(removed, 0);
+      assert.ok(platform.retry);
+      clearTimeout(platform.retry);
+    }
+    Object.assign(client, {
+      api: { post: async () => ({ data: { code: 0, result: { list: [] } } }) },
+    });
+    await platform.discoverDevices();
+    assert.equal(removed, 2);
+  });
+  for (const exhausted of [false, true]) {
+    it(
+      'refreshes HTTP 200 token errors once, retry exhausted = ' + exhausted,
+      async () => {
+        const client = createClient();
+        const mock = client as unknown as {
+          api: AxiosInstance;
+          buildApiClient: () => void;
+          token: string;
+        };
+        let count = 0;
+        let refreshes = 0;
+        Object.assign(client, {
+          token: 'old',
+          accountId: 'test',
+          login: async () => {
+            refreshes++;
+            mock.token = 'new';
+            return true;
+          },
+        });
+        mock.buildApiClient();
+        mock.api.defaults.adapter = async (config) => {
+          count++;
+          if (count === 2) {
+            assert.equal(config.headers.tk, 'new');
+            assert.equal(JSON.parse(config.data).token, 'new');
+          }
+          return {
+            config,
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            data: { code: count === 1 || exhausted ? -11001022 : 0 },
+          };
+        };
+        const request = mock.api.post('/mock', { token: 'old' });
+        if (exhausted) await assert.rejects(request, /Token expired/);
+        else assert.equal((await request).data.code, 0);
+        assert.equal(count, 2);
+        assert.equal(refreshes, 1);
+      },
+    );
+  }
+});
+
+it('restores a legacy accessory with both percentage sliders and no persisted client', async () => {
+  const runtime = '../../node_modules/homebridge/dist/api';
+  const { HomebridgeAPI } = await import(runtime);
+  const api = new HomebridgeAPI();
+  const config = {
+    platform: 'LevoitHumidifiers',
+    email: 'test',
+    password: 'test',
+    options: {},
+    accessories: { mist: true, warm_mist: true },
+  };
+  const platform = new Platform(NOOP_LOGGER, config, api);
+  const uuid = api.hap.uuid.generate('mock');
+  const accessory = new api.platformAccessory('Humidifier Test', uuid);
+  accessory.context = { device: { client: { token: 'secret' } } };
+  const { Service, Characteristic } = api.hap;
+  const storage = api.hap.HAPStorage.storage;
+  api.hap.HAPStorage.storage = () => ({
+    getItem: () => undefined,
+    setItemSync: () => {},
+  });
+  try {
+    const sliders = ['Mist', 'Warm Mist'].map((name, i) => {
+      const slider = accessory
+        .addService(Service.Fan, name, name)
+        .getCharacteristic(Characteristic.RotationSpeed);
+      slider.setProps({
+        maxValue: i ? 3 : 9,
+        validValues: i ? [0, 1, 2, 3] : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+      });
+      return slider;
+    });
+    platform.configureAccessory(accessory);
+    const fan = createFan(createClient(), LV600S_OLD, { uuid });
+    fan.updateInfo = async () => {};
+    Object.assign(platform, {
+      client: { startSession: async () => true, getDevices: async () => [fan] },
+    });
+    await platform.discoverDevices();
+    assert.equal(platform.registeredDevices.length, 1);
+    assert.deepEqual(accessory.context, { name: fan.name });
+    for (const slider of sliders) {
+      assert.equal(slider.props.validValues, undefined);
+      assert.equal(slider.props.maxValue, 100);
+      for (const value of [11, 89])
+        assert.equal(slider.validateUserInput(value), value);
+    }
+  } finally {
+    for (const device of platform.registeredDevices) device.stopPolling();
+    api.hap.HAPStorage.storage = storage;
+  }
 });

@@ -1,3 +1,5 @@
+import { cancelPending } from '../utils/debounce';
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -35,26 +37,26 @@ const characteristic: {
   /**
    * Sets warm mist on/off state.
    * - Off: Sets warm mist level to 0
-   * - On: Sets warm mist level to maximum (device limitation - VeSync API doesn't have separate on/off)
+   * - On: Resumes previous level or starts at the lowest level
    */
   set: async function (value: CharacteristicValue) {
-    const boolValue = value == 1;
+    if (!value) cancelPending(this.device.uuid, ['WarmMistLevel']);
+    return ordered(this.device.uuid, async () => {
+      const boolValue = value == 1;
 
-    if (!boolValue) {
-      // Turning off: set warm mist level to 0
-      await this.device.changeWarmMistLevel(0);
-      this.updateAllCharacteristics();
-    } else if (!this.device.warmEnabled && this.device.warmLevel === 0) {
-      // Turning on from Off state: set to highest warmMistLevel value
-      // This is because we can't determine the selected slider number from the WarmMistLevel characteristic.
-      // This appears like a bug (from Off, set to lowest level, but it will set to highest level instead),
-      // but there's not a good way to handle this since VeSync doesn't have an on/off for Warm Mode, just
-      // level selection.
-      await this.device.changeWarmMistLevel(
-        Number(this.device.deviceType.warmMistLevels),
-      );
-      this.updateAllCharacteristics();
-    }
+      if (!boolValue) {
+        // Turning off: set warm mist level to 0
+        await checked(this.device.changeWarmMistLevel(0));
+        this.updateAllCharacteristics();
+      } else if (!this.device.warmEnabled) {
+        // Resume the previous level when available. A companion slider write
+        // selects the final level without first requesting maximum heat.
+        await checked(
+          this.device.changeWarmMistLevel(this.device.warmLevel || 1),
+        );
+        this.updateAllCharacteristics();
+      }
+    });
   },
 };
 

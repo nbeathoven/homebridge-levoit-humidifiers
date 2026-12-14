@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -32,9 +33,11 @@ const characteristic: {
    * Sets the display state (on/off).
    */
   set: async function (value: CharacteristicValue) {
-    const boolValue = value == 1;
-    await this.device.setDisplay(boolValue);
-    this.updateAllCharacteristics();
+    return ordered(this.device.uuid, async () => {
+      const boolValue = value == 1;
+      await checked(this.device.setDisplay(boolValue));
+      this.updateAllCharacteristics();
+    });
   },
 };
 

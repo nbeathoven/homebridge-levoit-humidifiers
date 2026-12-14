@@ -1,3 +1,4 @@
+import { writeSignal } from '../utils/write';
 import axios, { AxiosInstance } from 'axios';
 import { Logger, PlatformConfig } from 'homebridge';
 import AsyncLock from 'async-lock';
@@ -361,7 +362,10 @@ export default class VeSync {
   private AXIOS_OPTIONS() {
     return {
       baseURL: this.baseURL,
-      timeout: this.config.options?.apiTimeout || 15000,
+      timeout: Math.min(
+        6000,
+        Math.max(1, Number(this.config.options?.apiTimeout) || 5500),
+      ),
     };
   }
 
@@ -373,7 +377,11 @@ export default class VeSync {
   private AUTH_AXIOS_OPTIONS(host?: string) {
     return {
       baseURL: host ?? this.baseURL,
-      timeout: this.config.options?.apiTimeout || 15000,
+      signal: writeSignal(),
+      timeout: Math.min(
+        6000,
+        Math.max(1, Number(this.config.options?.apiTimeout) || 5500),
+      ),
       headers: {
         'Content-Type': 'application/json; charset=UTF-8',
         'User-Agent': this.BYPASS_HEADER_UA,
@@ -460,6 +468,7 @@ export default class VeSync {
   private async loadSessionFromDisk(): Promise<SessionData | null> {
     if (!this.sessionFilePath) return null;
     try {
+      await fs.promises.chmod(this.sessionFilePath, 0o600);
       const raw = await fs.promises.readFile(this.sessionFilePath, 'utf8');
       const session = JSON.parse(raw) as SessionData;
 
@@ -540,11 +549,18 @@ export default class VeSync {
         lastValidatedAt: Date.now(),
       };
 
-      await fs.promises.writeFile(
-        this.sessionFilePath,
-        JSON.stringify(session, null, 2),
-        'utf8',
-      );
+      const temporary =
+        this.sessionFilePath + '.' + crypto.randomUUID() + '.tmp';
+      try {
+        await fs.promises.writeFile(
+          temporary,
+          JSON.stringify(session, null, 2),
+          { mode: 0o600, flag: 'wx' },
+        );
+        await fs.promises.rename(temporary, this.sessionFilePath);
+      } finally {
+        await fs.promises.rm(temporary, { force: true });
+      }
       this.debugMode.debug('[SESSION]', 'Persisted VeSync session to disk.');
     } catch (e) {
       this.debugMode.debug(
@@ -616,53 +632,57 @@ export default class VeSync {
     });
 
     // Automatic token refresh on 401 Unauthorized and token error codes
-    this.api.interceptors.response.use(
-      (resp) => {
-        // Check for token errors in successful responses (HTTP 200 with error code in body)
-        if (resp.status === 200 && resp.data?.code === TOKEN_EXPIRED_CODE) {
-          // Convert this into a rejection so the error handler below can retry
-          const error: any = new Error('Token expired');
-          error.response = resp;
-          error.config = resp.config;
-          error.isTokenExpired = true;
-          return Promise.reject(error);
-        }
-        return resp;
-      },
-      async (err) => {
-        const isTokenError =
-          err?.response?.status === 401 ||
-          err?.response?.status === 419 ||
-          err?.response?.data?.code === TOKEN_EXPIRED_CODE ||
-          err?.isTokenExpired;
+    this.api.interceptors.response.use((resp) => {
+      // Check for token errors in successful responses (HTTP 200 with error code in body)
+      if (resp.status === 200 && resp.data?.code === TOKEN_EXPIRED_CODE) {
+        // Convert this into a rejection so the error handler below can retry
+        const error: any = new Error('Token expired');
+        error.response = resp;
+        error.config = resp.config;
+        error.isTokenExpired = true;
+        return Promise.reject(error);
+      }
+      return resp;
+    });
+    // Rejections from a fulfilled interceptor are handled by the next interceptor.
+    this.api.interceptors.response.use(undefined, async (err) => {
+      const isTokenError =
+        err?.response?.status === 401 ||
+        err?.response?.status === 419 ||
+        err?.response?.data?.code === TOKEN_EXPIRED_CODE ||
+        err?.isTokenExpired;
 
-        if (isTokenError) {
-          // Prevent infinite retry loops
-          if (err.config?._retryAttempted) {
-            this.log.error(
-              'Token refresh failed after retry. Authentication may be broken.',
-            );
-            throw err;
-          }
-
-          this.debugMode.debug(
-            '[AUTH]',
-            'Token error detected, re-authenticating…',
+      if (isTokenError) {
+        // Prevent infinite retry loops
+        if (err.config?._retryAttempted) {
+          this.log.error(
+            'Token refresh failed after retry. Authentication may be broken.',
           );
-          const ok = await this.login();
-          if (ok && err.config && this.api) {
-            // Mark this request as already retried
-            err.config._retryAttempted = true;
-            // Retry the original request with new token
-            err.config.headers = err.config.headers || {};
-            err.config.headers.tk = this.token!;
-            err.config.headers.accountid = this.accountId!;
-            return this.api.request(err.config);
-          }
+          throw err;
         }
-        throw err;
-      },
-    );
+
+        this.debugMode.debug(
+          '[AUTH]',
+          'Token error detected, re-authenticating…',
+        );
+        const ok = await this.login();
+        if (ok && err.config && this.api) {
+          // Mark this request as already retried
+          err.config._retryAttempted = true;
+          // Retry the original request with new token
+          err.config.headers = err.config.headers || {};
+          err.config.headers.tk = this.token!;
+          err.config.headers.accountid = this.accountId!;
+          const body =
+            typeof err.config.data === 'string'
+              ? JSON.parse(err.config.data)
+              : err.config.data;
+          if (body) err.config.data = { ...body, ...this.generateBody(true) };
+          return this.api.request(err.config);
+        }
+      }
+      throw err;
+    });
   }
 
   // --- Public API ------------------------------------------------------------
@@ -710,9 +730,7 @@ export default class VeSync {
       this.log.warn(
         'VeSync API daily quota exceeded. The quota formula is "3200 + 1500 * user owned device number".',
       );
-      this.log.warn(
-        'Polling frequency has been reduced to 30 seconds. Quota resets daily.',
-      );
+      this.log.warn('Retaining cached state until the quota resets.');
       if (responseMsg) {
         this.debugMode.debug('[QUOTA]', responseMsg);
       }
@@ -760,7 +778,9 @@ export default class VeSync {
     method: BypassMethod,
     body = {},
   ): Promise<boolean> {
+    const signal = writeSignal();
     return lock.acquire('api-call', async () => {
+      if (signal?.aborted) throw new Error('VeSync request expired');
       if (!this.api) {
         throw new Error('The user is not logged in!');
       }
@@ -773,11 +793,15 @@ export default class VeSync {
         `with (${JSON.stringify(body)})...`,
       );
 
-      const response = await this.api.put('cloud/v2/deviceManaged/bypassV2', {
-        ...this.generateV2Body(fan, method, body),
-        ...this.generateDetailBody(),
-        ...this.generateBody(true),
-      });
+      const response = await this.api.put(
+        'cloud/v2/deviceManaged/bypassV2',
+        {
+          ...this.generateV2Body(fan, method, body),
+          ...this.generateDetailBody(),
+          ...this.generateBody(true),
+        },
+        { signal },
+      );
 
       const offlineResult = this.handleDeviceOffline(response.data?.msg, false);
       if (offlineResult !== undefined) {
@@ -788,24 +812,25 @@ export default class VeSync {
         this.debugMode.debug(
           '[SEND COMMAND]',
           'No response data!! JSON:',
-          JSON.stringify(response?.data),
+          String(response?.data?.code),
         );
       }
 
-      const isSuccess = response?.data?.code === 0;
+      const isSuccess =
+        response?.data?.code === 0 && (response.data.result?.code ?? 0) === 0;
       if (isSuccess) {
         this.debugMode.debug(
           '[SEND COMMAND]',
           `Successfully sent command ${method} to ${fan.name}`,
           `with (${JSON.stringify(body)})!`,
-          `Response: ${JSON.stringify(response.data)}`,
+          `Response: ${String(response.data?.code)}`,
         );
       } else {
         this.debugMode.debug(
           '[SEND COMMAND]',
           `Failed to send command ${method} to ${fan.name}`,
           `with (${JSON.stringify(body)})!`,
-          `Response: ${JSON.stringify(response?.data)}`,
+          `Response: ${String(response?.data?.code)}`,
         );
       }
 
@@ -840,12 +865,11 @@ export default class VeSync {
         ...this.generateBody(true),
       });
 
-      this.debugMode.debug('[DEVICE INFO]', JSON.stringify(response.data));
+      this.debugMode.debug('[DEVICE INFO]', String(response.data?.code));
 
       // Check for quota exceeded error
       if (this.handleQuotaExceeded(response.data?.code, response.data?.msg)) {
-        // Return null to indicate failure, but don't throw (allows graceful degradation)
-        return null;
+        throw new Error('VeSync quota exceeded');
       }
 
       const offlineResult = this.handleDeviceOffline(response.data?.msg, null);
@@ -857,10 +881,12 @@ export default class VeSync {
         this.debugMode.debug(
           '[GET DEVICE INFO]',
           'No response data!! JSON:',
-          JSON.stringify(response?.data),
+          String(response?.data?.code),
         );
       }
 
+      if (response.data?.code !== 0 || (response.data.result?.code ?? 0) !== 0)
+        throw new Error('Invalid VeSync status response');
       return response.data;
     });
   }
@@ -950,6 +976,7 @@ export default class VeSync {
           '[LOGIN]',
           `Backing off for ${wait}ms before next login attempt…`,
         );
+        if (writeSignal()) throw new Error('Login temporarily rate limited');
         await new Promise((resolve) => setTimeout(resolve, wait));
       }
       this.lastLoginAttempt = Date.now();
@@ -996,8 +1023,8 @@ export default class VeSync {
 
       this.debugMode.debug(
         '[LOGIN]',
-        'Raw step 2 response:',
-        JSON.stringify(step2Resp),
+        'Step 2 status:',
+        String(step2Resp?.code),
       );
 
       const codeIsNonZero =
@@ -1033,8 +1060,8 @@ export default class VeSync {
 
         this.debugMode.debug(
           '[LOGIN]',
-          'Raw step 2 response after retry:',
-          JSON.stringify(step2Resp),
+          'Step 2 status after retry:',
+          String(step2Resp?.code),
         );
       }
 
@@ -1045,7 +1072,7 @@ export default class VeSync {
       ) {
         this.debugMode.debug(
           '[LOGIN] Failed final step',
-          JSON.stringify(step2Resp),
+          String(step2Resp?.code),
         );
         // increase backoff on failure (cap at 5 minutes)
         this.loginBackoffMs = Math.min(this.loginBackoffMs * 2, 300000);
@@ -1147,7 +1174,7 @@ export default class VeSync {
     if (!resp?.data?.result || resp.data.code !== 0) {
       this.debugMode.debug(
         '[AUTH] Failed authByPWDOrOTM',
-        JSON.stringify(resp?.data),
+        String(resp?.data?.code),
       );
       throw new Error('VeSync authentication failed at step 1');
     }
@@ -1197,14 +1224,6 @@ export default class VeSync {
     if (bizToken) body.bizToken = bizToken;
     if (regionChange) body.regionChange = regionChange;
 
-    this.debugMode.debug(
-      '[LOGIN STEP 2] POST body',
-      JSON.stringify({
-        ...body,
-        bizToken: bizToken ? '***' : undefined,
-      }),
-    );
-
     try {
       const resp = await axios.post(
         '/user/api/accountManage/v1/loginByAuthorizeCode4Vesync',
@@ -1233,7 +1252,7 @@ export default class VeSync {
     return lock.acquire('api-call', async () => {
       if (!this.api) {
         this.log.error('The user is not logged in!');
-        return [];
+        throw new Error('VeSync API unavailable');
       }
 
       await this.ensureValidToken();
@@ -1246,38 +1265,24 @@ export default class VeSync {
         ...this.generateBody(true),
       });
 
-      // Check for quota exceeded error
-      if (this.handleQuotaExceeded(response.data?.code, response.data?.msg)) {
-        // Return empty array to indicate failure, but don't throw (allows graceful degradation)
-        return [];
+      const { code, msg, result } = response.data ?? {};
+      if (this.handleQuotaExceeded(code, msg))
+        throw new Error('VeSync quota exceeded');
+      const list: DeviceListItem[] = result?.list;
+      if (
+        code !== 0 ||
+        !Array.isArray(list) ||
+        list.length >= 1000 ||
+        Number(result.total ?? result.totalCount ?? 0) > list.length ||
+        list.some(
+          (item) =>
+            !item?.deviceType ||
+            !item.type ||
+            (item.type === 'wifi-air' && !item.uuid),
+        )
+      ) {
+        throw new Error('Incomplete VeSync device list');
       }
-
-      if (!response?.data) {
-        this.debugMode.debug(
-          '[GET DEVICES]',
-          'No response data!! JSON:',
-          JSON.stringify(response?.data),
-        );
-        return [];
-      }
-
-      if (!Array.isArray(response.data?.result?.list)) {
-        this.debugMode.debug(
-          '[GET DEVICES]',
-          'No list found!! JSON:',
-          JSON.stringify(response.data),
-        );
-        return [];
-      }
-
-      const { list } = response.data.result ?? { list: [] };
-
-      this.debugMode.debug(
-        '[GET DEVICES]',
-        'Device List -> JSON:',
-        JSON.stringify(list),
-      );
-
       const devices = (list as DeviceListItem[])
         .filter(
           ({ deviceType, type }) =>

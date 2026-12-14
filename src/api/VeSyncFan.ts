@@ -94,8 +94,7 @@ export default class VeSyncFan {
    */
   private resetStateToOff(): void {
     this._isOn = false;
-    this._humidityLevel = 0;
-    this._targetHumidity = 0;
+    this._warmEnabled = false;
     this._displayOn = false;
     this._mistLevel = 0;
     this._warmLevel = 0;
@@ -249,7 +248,7 @@ export default class VeSyncFan {
         if (this._targetHumidity > 0) {
           this._lastTargetHumidity = this._targetHumidity;
         }
-        this._humidityLevel = 0;
+
         this._mistLevel = 0;
         this._warmLevel = 0;
         this._warmEnabled = false;
@@ -268,12 +267,9 @@ export default class VeSyncFan {
         }
       }
     } else {
-      this.client.log.error('Failed to setPower due to unreachable device.');
-      if (this.client.config.options.showOffWhenDisconnected) {
-        this.resetStateToOff();
-      } else {
-        return false;
-      }
+      this.client.log.error(
+        'Power command rejected, keeping last confirmed state.',
+      );
     }
 
     return success;
@@ -645,24 +641,30 @@ export default class VeSyncFan {
 
         const data = await this.client.getDeviceInfo(this);
 
-        this.lastCheck = Date.now();
-        const deviceResult = data?.result?.result;
         if (
-          !deviceResult &&
+          data === null &&
           this.client.config.options?.showOffWhenDisconnected
         ) {
           this.resetStateToOff();
-          return;
-        } else if (!deviceResult) {
+          this.lastCheck = Date.now();
           return;
         }
-
-        const result = deviceResult;
-
-        this._humidityLevel = (result.humidity as number) ?? 0;
+        const result = data?.result?.result;
+        if (
+          !result ||
+          (isNewFormatDevice(this.model)
+            ? result.powerSwitch
+            : result.enabled) == null
+        ) {
+          throw new Error('Incomplete status response');
+        }
+        this.lastCheck = Date.now();
+        this._humidityLevel =
+          (result.humidity as number) ?? this._humidityLevel;
         // Fields are different on newer models
         if (isNewFormatDevice(this.model)) {
-          this._targetHumidity = (result.targetHumidity as number) ?? 0;
+          this._targetHumidity =
+            (result.targetHumidity as number) ?? this._targetHumidity;
           this._displayOn = (result.screenSwitch as boolean) ?? false;
           this._mode = (result.workMode as Mode) ?? Mode.Auto;
           this._isOn = (result.powerSwitch as number) === 1;
@@ -670,7 +672,8 @@ export default class VeSyncFan {
           this._mistLevel = (result.virtualLevel as number) ?? 0;
         } else {
           this._targetHumidity =
-            (result.configuration?.auto_target_humidity as number) ?? 0;
+            (result.configuration?.auto_target_humidity as number) ??
+            this._targetHumidity;
           this._displayOn = (result.display as boolean) ?? false;
           this._mode = (result.mode as Mode) ?? Mode.Auto;
           this._isOn = (result.enabled as boolean) ?? false;
@@ -704,6 +707,7 @@ export default class VeSyncFan {
           this._warmEnabled = (result.warm_enabled as boolean) ?? false;
         }
 
+        if (!this._isOn) this._warmEnabled = false;
         this._brightnessLevel =
           ((result.night_light_brightness ??
             result.rgbNightLight?.brightness) as number) ?? 0;
@@ -737,15 +741,8 @@ export default class VeSyncFan {
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         this.client.log.error(
-          'Failed to updateInfo due to unreachable device: ' + message,
+          'Status refresh failed, retaining last readings: ' + message,
         );
-        if (this.client.config.options.showOffWhenDisconnected) {
-          this.resetStateToOff();
-        } else {
-          throw new Error(
-            'Device was unreachable. Ensure it is plugged in and connected to WiFi.',
-          );
-        }
       }
     });
   }

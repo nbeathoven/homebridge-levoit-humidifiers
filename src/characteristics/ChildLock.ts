@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -37,11 +38,13 @@ const characteristic: {
    * Sets the physical child lock state.
    */
   set: async function (value: CharacteristicValue) {
-    const locked =
-      value ===
-      this.platform.Characteristic.LockPhysicalControls.CONTROL_LOCK_ENABLED;
-    await this.device.changeChildLock(locked);
-    this.updateAllCharacteristics();
+    return ordered(this.device.uuid, async () => {
+      const locked =
+        value ===
+        this.platform.Characteristic.LockPhysicalControls.CONTROL_LOCK_ENABLED;
+      await checked(this.device.changeChildLock(locked));
+      this.updateAllCharacteristics();
+    });
   },
 };
 

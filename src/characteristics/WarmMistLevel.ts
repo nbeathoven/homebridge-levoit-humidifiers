@@ -1,3 +1,4 @@
+import { checked } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -32,7 +33,7 @@ const characteristic: {
    */
   get: async function (): Promise<Nullable<CharacteristicValue>> {
     // Use cached state - background polling keeps this fresh
-    if (!this.device.isOn) {
+    if (!this.device.isOn || !this.device.warmEnabled) {
       return 0;
     }
     // Convert device level (0-3) to percentage (0-100)
@@ -55,8 +56,9 @@ const characteristic: {
   set: async function (value: CharacteristicValue) {
     const device = this.device;
 
-    debounceSet(
+    return debounceSet(
       device.uuid,
+      'WarmMistLevel',
       value,
       async (finalValue) => {
         const maxLevel = device.deviceType.warmMistLevels ?? 0;
@@ -66,22 +68,20 @@ const characteristic: {
         const deviceLevel = Math.round((finalValue / 100) * maxLevel);
 
         // Clamp to valid range
-        const clamped = Math.max(0, Math.min(maxLevel, deviceLevel));
+        const clamped =
+          finalValue <= 0 ? 0 : Math.max(1, Math.min(maxLevel, deviceLevel));
 
-        try {
-          // Avoid no-op - only update if value actually changed
-          if (device.warmLevel !== clamped) {
-            await device.changeWarmMistLevel(clamped);
-          }
-
-          // Update all HomeKit characteristics immediately
-          this.updateAllCharacteristics();
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.platform.log.debug(`[WARM] debounced set failed: ${message}`);
+        // Avoid no-op - only update if value actually changed
+        if (
+          device.warmLevel !== clamped ||
+          device.warmEnabled !== clamped > 0
+        ) {
+          await checked(device.changeWarmMistLevel(clamped));
         }
+
+        // Update all HomeKit characteristics immediately
+        this.updateAllCharacteristics();
       },
-      (message) => this.platform.log.debug(message),
     );
   },
 };

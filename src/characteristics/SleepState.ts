@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -45,26 +46,28 @@ const characteristic: {
    * - Off: Switches to Auto Mode (or Humidity mode for Superior 6000S models)
    */
   set: async function (value: CharacteristicValue) {
-    switch (value) {
-      case true:
-        // Turn on Sleep Mode
-        await this.device.changeMode(Mode.Sleep);
-        this.updateAllCharacteristics();
-        break;
-      case false:
-        // Turn off Sleep Mode - revert to appropriate auto mode
-        // Superior 6000S models (LEH-S601S/LEH-S602S) have both Auto and Humidity
-        // modes, use Humidity since Auto has its own switch (AutoPro)
-        if (isSuperior6000S(this.device.model)) {
-          await this.device.changeMode(Mode.Humidity);
+    return ordered(this.device.uuid, async () => {
+      switch (value) {
+        case true:
+          // Turn on Sleep Mode
+          await checked(this.device.changeMode(Mode.Sleep));
           this.updateAllCharacteristics();
           break;
-        } else {
-          await this.device.changeMode(Mode.Auto);
-          this.updateAllCharacteristics();
-          break;
-        }
-    }
+        case false:
+          // Turn off Sleep Mode - revert to appropriate auto mode
+          // Superior 6000S models (LEH-S601S/LEH-S602S) have both Auto and Humidity
+          // modes, use Humidity since Auto has its own switch (AutoPro)
+          if (isSuperior6000S(this.device.model)) {
+            await checked(this.device.changeMode(Mode.Humidity));
+            this.updateAllCharacteristics();
+            break;
+          } else {
+            await checked(this.device.changeMode(Mode.Auto));
+            this.updateAllCharacteristics();
+            break;
+          }
+      }
+    });
   },
 };
 

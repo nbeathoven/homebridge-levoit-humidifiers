@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -47,37 +48,39 @@ const characteristic: {
    * Turning off sets brightness to 0%.
    */
   set: async function (bool: CharacteristicValue) {
-    const action: string = bool ? 'on' : 'off';
-    const lightOnVal = this.device.lightOn;
-    const isCurrentlyOff =
-      (lightOnVal && lightOnVal === 'off') ||
-      (!lightOnVal && this.device.brightnessLevel === 0);
-    const isCurrentlyOn =
-      (lightOnVal && lightOnVal === 'on') ||
-      (!lightOnVal && this.device.brightnessLevel > 0);
+    return ordered(this.device.uuid, async () => {
+      const action: string = bool ? 'on' : 'off';
+      const lightOnVal = this.device.lightOn;
+      const isCurrentlyOff =
+        (lightOnVal && lightOnVal === 'off') ||
+        (!lightOnVal && this.device.brightnessLevel === 0);
+      const isCurrentlyOn =
+        (lightOnVal && lightOnVal === 'on') ||
+        (!lightOnVal && this.device.brightnessLevel > 0);
 
-    // Turning on: set to 50% brightness (device limitation)
-    // Note: Turning on the device will always make brightness 50%, even if you slide to 100% when turning it on.
-    if (isCurrentlyOff && bool === 1) {
-      if (this.device.deviceType.hasColorMode) {
-        // RGB models use setLightStatus
-        await this.device.setLightStatus(action, 50);
-      } else {
-        // Non-RGB models use setBrightness
-        await this.device.setBrightness(50);
+      // Turning on: set to 50% brightness (device limitation)
+      // Note: Turning on the device will always make brightness 50%, even if you slide to 100% when turning it on.
+      if (isCurrentlyOff && bool === 1) {
+        if (this.device.deviceType.hasColorMode) {
+          // RGB models use setLightStatus
+          await checked(this.device.setLightStatus(action, 50));
+        } else {
+          // Non-RGB models use setBrightness
+          await checked(this.device.setBrightness(50));
+        }
+        this.updateAllCharacteristics();
       }
-      this.updateAllCharacteristics();
-    }
 
-    // Turning off: set brightness to 0
-    if (isCurrentlyOn && bool === 0) {
-      if (this.device.deviceType.hasColorMode) {
-        await this.device.setLightStatus('off', 50);
-      } else {
-        await this.device.setBrightness(0);
+      // Turning off: set brightness to 0
+      if (isCurrentlyOn && bool === 0) {
+        if (this.device.deviceType.hasColorMode) {
+          await checked(this.device.setLightStatus('off', 50));
+        } else {
+          await checked(this.device.setBrightness(0));
+        }
+        this.updateAllCharacteristics();
       }
-      this.updateAllCharacteristics();
-    }
+    });
   },
 };
 

@@ -1,82 +1,59 @@
-import { CharacteristicValue } from 'homebridge';
+import { ordered } from './write';
+import type { CharacteristicValue } from 'homebridge';
 
-/**
- * Generic debounce utility for characteristic set handlers.
- * Prevents rapid API calls while users drag sliders in HomeKit.
- *
- * Usage:
- * ```ts
- * debounceSet(uuid, value, async (finalValue) => {
- *   // Apply finalValue after user stops adjusting
- * }, (message) => logger.debug(message)); // Optional logger
- * ```
- */
+// Only coalesce writes to the same control. All callers observe the final
+// command's result, including failures, before acknowledging HomeKit.
+interface Batch {
+  timer: NodeJS.Timeout;
+  result: Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+const batches = new Map<string, Batch>();
 
-/**
- * Timer map for tracking active debounce timers.
- * Key: device UUID, Value: NodeJS.Timeout
- */
-const timers = new Map<string, NodeJS.Timeout>();
-
-/**
- * Pending values map for tracking values waiting to be applied.
- * Key: device UUID, Value: pending value
- */
-const pendingValues = new Map<string, number>();
-
-/**
- * Default debounce delay in milliseconds.
- */
-const DEBOUNCE_DELAY_MS = 300;
-
-/**
- * Debounces a set operation for a characteristic.
- * If called multiple times within the debounce window, only the last value is applied.
- *
- * @param uuid - Device UUID to uniquely identify the device
- * @param value - New value to set (will be rounded to integer)
- * @param callback - Function to call with the final value after debounce period
- * @param logger - Optional logger function for error logging (e.g., (msg) => log.debug(msg))
- */
 export function debounceSet(
   uuid: string,
-  value: number | CharacteristicValue,
-  callback: (finalValue: number) => Promise<void> | void,
-  logger?: (message: string) => void,
-): void {
-  // Round because HomeKit may send floats while dragging
-  const roundedValue = Math.round(Number(value));
-  pendingValues.set(uuid, roundedValue);
-
-  // Clear existing timer if user is still adjusting
-  const existing = timers.get(uuid);
-  if (existing) {
-    clearTimeout(existing);
-  }
-
-  // Set new timer to apply value after user stops adjusting
+  control: string,
+  value: CharacteristicValue,
+  callback: (value: number) => Promise<void>,
+): Promise<void> {
+  const key = uuid + ':' + control;
+  const previous = batches.get(key);
+  if (previous) clearTimeout(previous.timer);
   const timer = setTimeout(async () => {
-    timers.delete(uuid);
-
-    const finalValue = pendingValues.get(uuid);
-    pendingValues.delete(uuid);
-
-    if (finalValue === undefined) {
-      return;
-    }
-
-    // Execute the callback with the final value
+    batches.delete(key);
     try {
-      await callback(finalValue);
-    } catch (err) {
-      // Errors should be handled by the callback, but we catch here to prevent unhandled rejections
-      // Log error if logger is provided, otherwise silently catch (callbacks handle their own errors)
-      const message = err instanceof Error ? err.message : String(err);
-      if (logger) {
-        logger(`[DEBOUNCE] Callback failed for ${uuid}: ${message}`);
-      }
+      await ordered(uuid, () => callback(Number(value)));
+      batch.resolve();
+    } catch (error) {
+      batch.reject(error);
     }
-  }, DEBOUNCE_DELAY_MS);
+  }, 300);
+  let resolve!: () => void;
+  let reject!: (err: unknown) => void;
+  const batch = previous ?? {
+    timer,
+    result: new Promise<void>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    }),
+    resolve,
+    reject,
+  };
+  batch.timer = timer;
+  batches.set(key, batch);
+  return batch.result;
+}
 
-  timers.set(uuid, timer);
+// A later explicit power-off supersedes any slider waiting to turn it back on.
+export function cancelPending(uuid: string, controls: string[]) {
+  for (const control of controls) {
+    const key = uuid + ':' + control;
+    const batch = batches.get(key);
+    if (batch) {
+      batches.delete(key);
+      clearTimeout(batch.timer);
+      batch.reject(new Error('Superseded by power off'));
+    }
+  }
 }

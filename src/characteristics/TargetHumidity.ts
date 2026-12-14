@@ -1,3 +1,4 @@
+import { checked } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -50,73 +51,66 @@ const characteristic: {
   set: async function (humidity: CharacteristicValue) {
     const device = this.device;
 
-    debounceSet(
+    return debounceSet(
       device.uuid,
+      'TargetHumidity',
       humidity,
       async (finalValue) => {
-        try {
-          if (finalValue <= 0) {
-            await device.setPower(false);
-            this.updateAllCharacteristics();
-            return;
-          }
-
-          if (!device.isOn) {
-            await device.setPower(true);
-          }
-
-          let h = finalValue;
-          if (h < device.deviceType.minHumidityLevel)
-            h = device.deviceType.minHumidityLevel;
-          if (h > device.deviceType.maxHumidityLevel)
-            h = device.deviceType.maxHumidityLevel;
-
-          // Determine correct auto-like mode based on device type
-          // Only the newer LUH-A603S uses "Humidity" mode - the older LUH-A602S
-          // uses plain "Auto". AutoPro-capable devices use "Humidity" mode too
-          // once verified (see humiditySliderTargetsAutoMode), otherwise
-          // "AutoPro"; others use "Auto"
-          let autoLikeMode: Mode;
-          if (
-            (isLV600S(device.model) && isNewFormatDevice(device.model)) ||
-            (device.deviceType.hasAutoProMode &&
-              device.deviceType.humiditySliderTargetsAutoMode)
-          ) {
-            autoLikeMode = Mode.Humidity;
-          } else if (device.deviceType.hasAutoProMode) {
-            autoLikeMode = Mode.AutoPro;
-          } else {
-            autoLikeMode = Mode.Auto;
-          }
-
-          // LV600S / Oasis cannot change target humidity in Sleep mode
-          const canSetTargetHumidityInSleep =
-            !isLV600S(device.model) &&
-            !device.model.startsWith(DevicePrefix.OASIS) &&
-            !device.model.startsWith(DevicePrefix.OASIS_1000S);
-
-          // Switch to auto-like mode if currently in Manual or Sleep (for LV600S/Oasis)
-          const shouldSwitchToAutoLike =
-            device.mode === Mode.Manual ||
-            (device.mode === Mode.Sleep && !canSetTargetHumidityInSleep);
-
-          if (shouldSwitchToAutoLike) {
-            await device.changeMode(autoLikeMode);
-          }
-
-          // Apply the target humidity
-          await device.setTargetHumidity(h);
-
-          // Update all HomeKit characteristics immediately
+        if (finalValue <= 0) {
+          await checked(device.setPower(false));
           this.updateAllCharacteristics();
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          this.platform.log.debug(
-            `[HUMIDITY] debounced set failed: ${message}`,
-          );
+          return;
         }
+
+        if (!device.isOn) {
+          await checked(device.setPower(true));
+        }
+
+        let h = Math.round(finalValue);
+        if (h < device.deviceType.minHumidityLevel)
+          h = device.deviceType.minHumidityLevel;
+        if (h > device.deviceType.maxHumidityLevel)
+          h = device.deviceType.maxHumidityLevel;
+
+        // Determine correct auto-like mode based on device type
+        // Only the newer LUH-A603S uses "Humidity" mode - the older LUH-A602S
+        // uses plain "Auto". AutoPro-capable devices use "Humidity" mode too
+        // once verified (see humiditySliderTargetsAutoMode), otherwise
+        // "AutoPro"; others use "Auto"
+        let autoLikeMode: Mode;
+        if (
+          (isLV600S(device.model) && isNewFormatDevice(device.model)) ||
+          (device.deviceType.hasAutoProMode &&
+            device.deviceType.humiditySliderTargetsAutoMode)
+        ) {
+          autoLikeMode = Mode.Humidity;
+        } else if (device.deviceType.hasAutoProMode) {
+          autoLikeMode = Mode.AutoPro;
+        } else {
+          autoLikeMode = Mode.Auto;
+        }
+
+        // LV600S / Oasis cannot change target humidity in Sleep mode
+        const canSetTargetHumidityInSleep =
+          !isLV600S(device.model) &&
+          !device.model.startsWith(DevicePrefix.OASIS) &&
+          !device.model.startsWith(DevicePrefix.OASIS_1000S);
+
+        // Switch to auto-like mode if currently in Manual or Sleep (for LV600S/Oasis)
+        const shouldSwitchToAutoLike =
+          device.mode === Mode.Manual ||
+          (device.mode === Mode.Sleep && !canSetTargetHumidityInSleep);
+
+        if (shouldSwitchToAutoLike) {
+          await checked(device.changeMode(autoLikeMode));
+        }
+
+        // Apply the target humidity
+        await checked(device.setTargetHumidity(h));
+
+        // Update all HomeKit characteristics immediately
+        this.updateAllCharacteristics();
       },
-      (message) => this.platform.log.debug(message),
     );
   },
 };

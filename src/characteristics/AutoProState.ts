@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -48,24 +49,28 @@ const characteristic: {
    * - Off: Returns to Humidity (Smart) mode where verified, otherwise Manual
    */
   set: async function (value: CharacteristicValue) {
-    switch (value) {
-      case true:
-        // Turn on AutoPro Mode
-        await this.device.changeMode(Mode.AutoPro);
-        this.updateAllCharacteristics();
-        break;
-      case false:
-        // Turn off AutoPro Mode - return to Humidity (Smart) mode on devices
-        // where that's confirmed valid, otherwise fall back to Manual (matches
-        // the target humidity slider's mode selection in TargetHumidity.ts)
-        await this.device.changeMode(
-          this.device.deviceType.humiditySliderTargetsAutoMode
-            ? Mode.Humidity
-            : Mode.Manual,
-        );
-        this.updateAllCharacteristics();
-        break;
-    }
+    return ordered(this.device.uuid, async () => {
+      switch (value) {
+        case true:
+          // Turn on AutoPro Mode
+          await checked(this.device.changeMode(Mode.AutoPro));
+          this.updateAllCharacteristics();
+          break;
+        case false:
+          // Turn off AutoPro Mode - return to Humidity (Smart) mode on devices
+          // where that's confirmed valid, otherwise fall back to Manual (matches
+          // the target humidity slider's mode selection in TargetHumidity.ts)
+          await checked(
+            this.device.changeMode(
+              this.device.deviceType.humiditySliderTargetsAutoMode
+                ? Mode.Humidity
+                : Mode.Manual,
+            ),
+          );
+          this.updateAllCharacteristics();
+          break;
+      }
+    });
   },
 };
 

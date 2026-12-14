@@ -1,3 +1,4 @@
+import { boundedWrite } from './utils/write';
 import { Service } from 'homebridge';
 
 import Platform, { VeSyncPlatformAccessory } from './platform';
@@ -80,13 +81,10 @@ export default class VeSyncAccessory {
     return this.device.uuid.toString();
   }
 
-  private get device() {
-    return this.accessory.context.device;
-  }
-
   constructor(
     private readonly platform: Platform,
     private readonly accessory: VeSyncPlatformAccessory,
+    private readonly device: VeSyncFan,
   ) {
     const config = platform.config;
     const accessories = config.accessories ? config.accessories : {};
@@ -149,7 +147,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.Active)
       .onGet(Active.get.bind(this))
-      .onSet(Active.set.bind(this));
+      .onSet(boundedWrite(Active.set.bind(this)));
 
     service
       .getCharacteristic(
@@ -171,7 +169,7 @@ export default class VeSyncAccessory {
       )
       .setProps({ minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(TargetHumidity.get.bind(this))
-      .onSet(TargetHumidity.set.bind(this));
+      .onSet(boundedWrite(TargetHumidity.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
@@ -181,7 +179,7 @@ export default class VeSyncAccessory {
       service
         .getCharacteristic(this.platform.Characteristic.LockPhysicalControls)
         .onGet(ChildLock.get.bind(this))
-        .onSet(ChildLock.set.bind(this));
+        .onSet(boundedWrite(ChildLock.set.bind(this)));
     } else if (
       service.testCharacteristic(
         this.platform.Characteristic.LockPhysicalControls,
@@ -271,13 +269,13 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(Active.get.bind(this))
-      .onSet(Active.set.bind(this));
+      .onSet(boundedWrite(Active.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
-      .setProps({ minStep: 1, minValue: 0, maxValue: 100 })
+      .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(MistLevel.get.bind(this))
-      .onSet(MistLevel.set.bind(this));
+      .onSet(boundedWrite(MistLevel.set.bind(this)));
 
     this.humidifierService.addLinkedService(service);
     return service;
@@ -300,7 +298,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(DisplayState.get.bind(this))
-      .onSet(DisplayState.set.bind(this));
+      .onSet(boundedWrite(DisplayState.set.bind(this)));
     return service;
   }
 
@@ -344,13 +342,13 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(WarmActive.get.bind(this))
-      .onSet(WarmActive.set.bind(this));
+      .onSet(boundedWrite(WarmActive.set.bind(this)));
 
     service
       .getCharacteristic(this.platform.Characteristic.RotationSpeed)
-      .setProps({ minStep: 1, minValue: 0, maxValue: 100 })
+      .setProps({ validValues: null, minStep: 1, minValue: 0, maxValue: 100 })
       .onGet(WarmMistLevel.get.bind(this))
-      .onSet(WarmMistLevel.set.bind(this));
+      .onSet(boundedWrite(WarmMistLevel.set.bind(this)));
 
     return service;
   }
@@ -374,7 +372,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(SleepState.get.bind(this))
-      .onSet(SleepState.set.bind(this));
+      .onSet(boundedWrite(SleepState.set.bind(this)));
     return service;
   }
 
@@ -398,7 +396,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(LightState.get.bind(this))
-      .onSet(LightState.set.bind(this));
+      .onSet(boundedWrite(LightState.set.bind(this)));
 
     const props = this.device.deviceType.hasColorMode
       ? { minValue: 39, maxValue: 100 }
@@ -413,7 +411,7 @@ export default class VeSyncAccessory {
       .getCharacteristic(this.platform.Characteristic.Brightness)
       .setProps(props)
       .onGet(LightBrightness.get.bind(this))
-      .onSet(LightBrightness.set.bind(this));
+      .onSet(boundedWrite(LightBrightness.set.bind(this)));
 
     return service;
   }
@@ -437,7 +435,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(AutoProState.get.bind(this))
-      .onSet(AutoProState.set.bind(this));
+      .onSet(boundedWrite(AutoProState.set.bind(this)));
     return service;
   }
 
@@ -461,7 +459,7 @@ export default class VeSyncAccessory {
     service
       .getCharacteristic(this.platform.Characteristic.On)
       .onGet(AutoDrying.get.bind(this))
-      .onSet(AutoDrying.set.bind(this));
+      .onSet(boundedWrite(AutoDrying.set.bind(this)));
     return service;
   }
 
@@ -643,9 +641,12 @@ export default class VeSyncAccessory {
     if (this.warmMistService) {
       this.warmMistService
         .getCharacteristic(this.platform.Characteristic.On)
-        .updateValue(device.warmEnabled);
+        .updateValue(device.isOn && device.warmEnabled);
       const maxWarm = device.deviceType.warmMistLevels ?? 0;
-      const warmPct = device.isOn ? toPercent(device.warmLevel, maxWarm) : 0;
+      const warmPct =
+        device.isOn && device.warmEnabled
+          ? toPercent(device.warmLevel, maxWarm)
+          : 0;
       this.warmMistService
         .getCharacteristic(this.platform.Characteristic.RotationSpeed)
         .updateValue(warmPct);

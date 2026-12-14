@@ -1,3 +1,4 @@
+import { checked } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -60,52 +61,43 @@ const characteristic: {
   set: async function (value: CharacteristicValue) {
     const device = this.device;
 
-    debounceSet(
-      device.uuid,
-      value,
-      async (finalValue) => {
-        const maxLevel = device.deviceType.mistLevels;
+    return debounceSet(device.uuid, 'MistLevel', value, async (finalValue) => {
+      const maxLevel = device.deviceType.mistLevels;
 
-        // Convert percentage (0-100) to device level (0-9)
-        // Round to nearest level
-        const deviceLevel = Math.round((finalValue / 100) * maxLevel);
+      // Convert percentage (0-100) to device level (0-9)
+      // Round to nearest level
+      const deviceLevel = Math.round((finalValue / 100) * maxLevel);
 
-        // Clamp to valid range
-        const clamped = Math.max(0, Math.min(maxLevel, deviceLevel));
+      // Clamp to valid range
+      const clamped =
+        finalValue <= 0 ? 0 : Math.max(1, Math.min(maxLevel, deviceLevel));
 
-        try {
-          // Level 0 turns device off
-          if (clamped === 0) {
-            await device.setPower(false);
-            this.updateAllCharacteristics();
-            return;
-          }
+      // Level 0 turns device off
+      if (clamped === 0) {
+        if (device.isOn) await checked(device.setPower(false));
+        this.updateAllCharacteristics();
+        return;
+      }
 
-          // Most devices need Manual mode, but some (with warm mode, except O601S) can change in Auto
-          const needsManual =
-            (!device.deviceType.hasWarmMode ||
-              device.model.startsWith(DevicePrefix.O601S)) &&
-            device.mode !== Mode.Manual;
+      if (!device.isOn) await checked(device.setPower(true));
+      // Most devices need Manual mode, but some (with warm mode, except O601S) can change in Auto
+      const needsManual =
+        (!device.deviceType.hasWarmMode ||
+          device.model.startsWith(DevicePrefix.O601S)) &&
+        device.mode !== Mode.Manual;
 
-          if (needsManual) {
-            await device.changeMode(Mode.Manual);
-          }
+      if (needsManual) {
+        await checked(device.changeMode(Mode.Manual));
+      }
 
-          // Only update if value actually changed
-          if (device.mistLevel !== clamped) {
-            await device.changeMistLevel(clamped);
-          }
+      // Only update if value actually changed
+      if (device.mistLevel !== clamped) {
+        await checked(device.changeMistLevel(clamped));
+      }
 
-          // Update all HomeKit characteristics immediately
-          this.updateAllCharacteristics();
-        } catch (err) {
-          // Don't crash the plugin on timer errors; log for debugging
-          const message = err instanceof Error ? err.message : String(err);
-          this.platform.log.debug(`[MIST] debounced set failed: ${message}`);
-        }
-      },
-      (message) => this.platform.log.debug(message),
-    );
+      // Update all HomeKit characteristics immediately
+      this.updateAllCharacteristics();
+    });
   },
 };
 

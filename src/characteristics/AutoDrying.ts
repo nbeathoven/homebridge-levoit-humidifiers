@@ -1,3 +1,4 @@
+import { checked, ordered } from '../utils/write';
 import {
   CharacteristicGetHandler,
   CharacteristicSetHandler,
@@ -34,8 +35,10 @@ const characteristic: {
    * Enables or disables automatic drying.
    */
   set: async function (value: CharacteristicValue) {
-    await this.device.changeAutoDrying(value as boolean);
-    this.updateAllCharacteristics();
+    return ordered(this.device.uuid, async () => {
+      await checked(this.device.changeAutoDrying(value as boolean));
+      this.updateAllCharacteristics();
+    });
   },
 };
 
