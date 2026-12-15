@@ -40,3 +40,16 @@ Use [the regression suite](src/api/VeSyncFan.spec.ts) to check device payloads a
 ## Installation and rollback
 
 Keep a protected backup of the plugin, its cache and the dependency manifest. Install the built tarball as a local file dependency in Homebridge storage and restart the Levoit child bridge. Verify discovery, existing accessory identity and both sliders after the next poll. A registry update replaces this fork. To return to upstream, reinstall homebridge-levoit-humidifiers@1.23.4, replace the local file dependency with the upstream version and restart the child bridge. Keep the current cache to avoid restoring old credentials.
+
+## Diagnosing a shared Apple Home outage
+
+Record when Home first shows Updating and which hub is active under Home
+Settings → Home Hubs & Bridges. Compare an unrelated child bridge and check
+the Homebridge UI locally. Cached readings can survive a cloud failure, so
+also check for a successful VeSync refresh after any timeout.
+
+Compare the timing of cloud errors with the full outage window. If several
+bridges are unreachable in Home while local reads and their independent
+data sources still work, check hub connectivity and try another preferred
+hub. Verify recovery in Home before changing polling intervals or resetting
+pairings. A quiet TCP connection alone cannot identify the active hub.
