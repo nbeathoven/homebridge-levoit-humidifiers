@@ -26,7 +26,7 @@ Moving Mist to 89% on an LV600S selects level 8. The slider timer combines the d
 
 Use [the regression suite](src/api/VeSyncFan.spec.ts) to check device payloads and telemetry. For slider, ordering or notification bugs, use the Homebridge integration fixture. It exercises the real characteristic handlers against a simulated cloud, including the value Homebridge stores after a setter resolves. Test both orders of paired events and include a failure path.
 
-## Behavior in 1.23.4-nima.4
+## Behavior in 1.23.4-nima.5
 
 - Both fan sliders retain their HomeKit identity and clear old level restrictions. Positive percentages map to at least level 1. HomeKit receives the rounded device percentage after the write completes.
 - Mist 0 powers off the humidifier. Warm Mist 0 disables heat. Heat stays disabled when main power is off or cannot be verified. A stale power reading triggers a fresh check before enabling heat.
@@ -35,7 +35,7 @@ Use [the regression suite](src/api/VeSyncFan.spec.ts) to check device payloads a
 - Recent commands take precedence over conflicting readings for five seconds. Missing and invalid telemetry fields retain their previous values. Off and idle are separate states. After a temporary failure or 45 seconds without confirmation, a cached power value cannot suppress a new power command.
 - After a control change, a follow-up poll runs after 5.5 seconds of inactivity. Otherwise the configured interval applies while running, with a minimum 60 seconds while off. Failures increase the interval up to five minutes, respecting longer user settings. Quota errors pause API calls for five minutes and double the cooldown on repeated failures up to an hour. Debug logs include queue time, request duration, reading age and failure counts.
 - Invalid discovery responses retain the cache. Retry discovery after five minutes and retry individual device initialization after one minute, respecting quota delays. A complete successful inventory can remove absent devices.
-- Session renewal retries token errors once and records the issuance time even for opaque tokens. Only the device name is kept in accessory context. Protect Homebridge configuration and backup files separately.
+- Session timestamps accept seconds or milliseconds and migrate older cache files without renewing the token. Session renewal retries token errors once and records the issuance time even for opaque tokens. Only the device name is kept in accessory context. Protect Homebridge configuration and backup files separately.
 
 ## Installation and rollback
 

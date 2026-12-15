@@ -140,14 +140,21 @@ function stableTerminalId(): string {
 }
 
 /**
- * Decodes JWT timestamps (issued at, expires at) from a token.
- * Best-effort decoder with no signature verification.
- * Used to validate session token expiration.
- *
- * @param token - JWT token string
- * @returns Object with iat (issued at) and exp (expires at) timestamps, or empty object on error
+ * Standard JWT timestamps are seconds, but VeSync also sends milliseconds.
+ * Normalize once at the input boundary. All comparisons and disk fields use
+ * milliseconds, the same unit as Date.now().
  */
-function decodeJwtTimestamps(token: string): { iat?: number; exp?: number } {
+function epochMs(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+    return undefined;
+  return value < 1e11 ? value * 1000 : value;
+}
+
+/** Read timing hints only. VeSync still authenticates every API request. */
+function decodeJwtTimestamps(token: string): {
+  issuedMs?: number;
+  expiresMs?: number;
+} {
   try {
     const parts = token.split('.');
     if (parts.length < 2) return {};
@@ -159,7 +166,7 @@ function decodeJwtTimestamps(token: string): { iat?: number; exp?: number } {
       .padEnd(Math.ceil(part.length / 4) * 4, '=');
     const json = Buffer.from(payload, 'base64').toString('utf8');
     const obj = JSON.parse(json);
-    return { iat: obj.iat, exp: obj.exp };
+    return { issuedMs: epochMs(obj.iat), expiresMs: epochMs(obj.exp) };
   } catch {
     return {};
   }
@@ -258,6 +265,7 @@ export default class VeSync {
   // Opaque tokens have no issued-at claim. Keep their original acquisition
   // time across restarts so checking a token never extends its lifetime.
   private sessionStarted = Date.now();
+  private migrateSession = false;
   private readonly lock = new AsyncLock();
   private quotaUntil = 0;
   private quotaWait = 0;
@@ -515,9 +523,11 @@ export default class VeSync {
       }
 
       const now = Date.now();
-      const { iat, exp } = decodeJwtTimestamps(session.token);
+      const { issuedMs: tokenIssuedMs, expiresMs } = decodeJwtTimestamps(
+        session.token,
+      );
 
-      if (exp && exp * 1000 <= now) {
+      if (expiresMs !== undefined && expiresMs <= now) {
         this.debugMode.debug(
           '[SESSION]',
           'Persisted token is expired, ignoring.',
@@ -525,14 +535,18 @@ export default class VeSync {
         return null;
       }
 
-      // JWT claims use seconds. Legacy files may store seconds or milliseconds.
-      // Use the saved validation time only when no issuance time is available.
+      // Earlier builds multiplied millisecond claims twice. Prefer the
+      // original token claim. Only repair a microsecond value in legacy files.
       const stored = session.issuedAt;
-      let issuedMs = session.lastValidatedAt;
-      if (stored) issuedMs = stored < 1e12 ? stored * 1000 : stored;
-      if (iat) issuedMs = iat * 1000;
-      if (!Number.isFinite(issuedMs) || issuedMs > now + 60000) return null;
+      const legacyIssuedMs =
+        stored && stored >= 1e14 ? stored / 1000 : epochMs(stored);
+      const issuedMs =
+        tokenIssuedMs ?? legacyIssuedMs ?? epochMs(session.lastValidatedAt);
+      if (issuedMs === undefined || issuedMs > now + 60000) return null;
       session.issuedAt = issuedMs;
+      this.migrateSession =
+        stored !== issuedMs ||
+        (session.expiresAt ?? null) !== (expiresMs ?? null);
       if (now - issuedMs > this.TOKEN_MAX_AGE_MS) {
         this.debugMode.debug(
           '[SESSION]',
@@ -565,7 +579,7 @@ export default class VeSync {
   private async saveSessionToDisk(): Promise<void> {
     if (!this.sessionFilePath || !this.token || !this.accountId) return;
     try {
-      const { iat, exp } = decodeJwtTimestamps(this.token);
+      const { issuedMs, expiresMs } = decodeJwtTimestamps(this.token);
       const session: SessionData = {
         token: this.token,
         accountId: this.accountId,
@@ -574,8 +588,8 @@ export default class VeSync {
         baseURL: this.baseURL,
         region: this.region,
         username: this.email,
-        issuedAt: iat ? iat * 1000 : this.sessionStarted,
-        expiresAt: exp ?? null,
+        issuedAt: issuedMs ?? this.sessionStarted,
+        expiresAt: expiresMs ?? null,
         lastValidatedAt: Date.now(),
       };
 
@@ -615,10 +629,10 @@ export default class VeSync {
     }
 
     const now = Date.now();
-    const { iat, exp } = decodeJwtTimestamps(this.token);
+    const { issuedMs, expiresMs } = decodeJwtTimestamps(this.token);
 
     // Check JWT expiration if present
-    if (exp && exp * 1000 <= now) {
+    if (expiresMs !== undefined && expiresMs <= now) {
       this.debugMode.debug(
         '[TOKEN]',
         'Token expired according to JWT exp claim',
@@ -627,10 +641,8 @@ export default class VeSync {
     }
 
     // If no exp claim, check against max age (25 days)
-    // We use iat from JWT or fall back to a conservative estimate
-    if (!exp) {
-      const issuedMs = iat ? iat * 1000 : this.sessionStarted;
-      if (now - issuedMs > this.TOKEN_MAX_AGE_MS) {
+    if (expiresMs === undefined) {
+      if (now - (issuedMs ?? this.sessionStarted) > this.TOKEN_MAX_AGE_MS) {
         this.debugMode.debug('[TOKEN]', 'Token appears too old (no exp claim)');
         return false;
       }
@@ -948,6 +960,11 @@ export default class VeSync {
 
       try {
         this.buildApiClient();
+        // Rewrite only legacy metadata, retaining the original token and age.
+        if (this.migrateSession) {
+          await this.saveSessionToDisk();
+          this.migrateSession = false;
+        }
         return true;
       } catch (e) {
         this.debugMode.debug(
