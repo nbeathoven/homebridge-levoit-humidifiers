@@ -346,6 +346,8 @@ export default class VeSyncFan {
         this.acknowledge('mist', 'warm', 'display', 'light');
         this.resetStateToOff();
       } else {
+        // A mode reported while off may differ from the resumed mode.
+        if (isLV600S(this.model)) this.confirmedAt.delete('mode');
         // Bridge a missing start-up reading until the next successful poll.
         if (this._targetHumidity === 0 && this._lastTargetHumidity > 0) {
           this._targetHumidity = this._lastTargetHumidity;
@@ -424,21 +426,27 @@ export default class VeSyncFan {
       BypassMethod.MODE,
       modeJson,
     );
-    if (success && mode === Mode.Humidity && isLV600S(this.model)) {
-      // An accepted mode command can leave the device in Manual. Read
-      // directly so the cache's post-write grace period cannot mask it.
-      if (!(await this.confirmHumidityMode())) return false;
-    }
-    if (success) {
-      this.acknowledge('mode');
-      this._mode = mode;
+    if (!success) return false;
+
+    // The LV600S can acknowledge a command without switching modes.
+    // Check the raw status before caching the mode or writing its setting.
+    if (
+      isLV600S(this.model) &&
+      (mode === Mode.Humidity || mode === Mode.Manual)
+    ) {
+      if (!(await this.confirmMode(mode))) return false;
+      // A level observed under automatic control cannot confirm the
+      // selected Manual setting, even when the two numbers match.
+      if (mode === Mode.Manual) this.confirmedAt.delete('mist');
     }
 
-    return success;
+    this.acknowledge('mode');
+    this._mode = mode;
+    return true;
   }
 
   /** Allow one delayed status read for cloud lag, without resending the command. */
-  private async confirmHumidityMode(): Promise<boolean> {
+  private async confirmMode(expected: Mode): Promise<boolean> {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt)
         await delay(timing.modeRetry, undefined, { signal: writeSignal() });
@@ -446,10 +454,10 @@ export default class VeSyncFan {
       const mode = isNewFormatDevice(this.model)
         ? status?.workMode
         : status?.mode;
-      if (mode === Mode.Humidity) return true;
+      if (mode === expected) return true;
     }
     this.client.log.warn(
-      'LV600S did not confirm humidity mode. Skipping target change.',
+      `LV600S did not confirm ${expected} mode. Skipping the requested setting.`,
     );
     return false;
   }

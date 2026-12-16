@@ -4,7 +4,7 @@
   "displayName": "Levoit Humidifiers",
   "main": "dist/index.js",
   "license": "Apache-2.0",
-  "version": "1.23.4-nima.6",
+  "version": "1.23.4-nima.7",
   "private": false,
   "bugs": {
     "url": "https://github.com/pschroeder89/homebridge-levoit-humidifiers/issues"
@@ -15,6 +15,7 @@
   },
   "scripts": {
     "remove-link": "npm -g remove homebridge-levoit-humidifiers",
+    "prepack": "npm run build",
     "prepublishOnly": "npm run lint && npm run test && npm run build",
     "watch": "npm run build && npm link && nodemon",
     "lint": "eslint src/**/*.ts --max-warnings=0",

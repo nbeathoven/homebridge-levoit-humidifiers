@@ -26,6 +26,14 @@ Moving Mist to 89% on an LV600S selects level 8. The slider timer combines the d
 
 Use [the regression suite](src/api/VeSyncFan.spec.ts) to check device payloads and telemetry. For slider, ordering or notification bugs, use the Homebridge integration fixture. It exercises the real characteristic handlers against a simulated cloud, including the value Homebridge stores after a setter resolves. Test both orders of paired events and include a failure path.
 
+## LV600S slider behavior in 1.23.4-nima.7
+
+A positive Mist write selects Manual, including when the current automatic output already matches the requested level. A positive humidity target selects Humidity. Warm Mist changes only heat. Mist at zero turns off the unit directly.
+
+The device confirms each transition before the plugin sends the level or target. If the first read lags, the plugin retries the read once. A failed confirmation leaves the dependent setting untouched and returns a HomeKit error. After power-on the plugin rechecks the mode because the off-state reading can describe the previous session.
+
+The package build starts from an empty output directory. The npm ignore rules also exclude numbered copies left by file synchronization.
+
 ## LV600S target humidity in 1.23.4-nima.6
 
 Moving the humidity slider to a positive value selects humidity control. Both LV600S generations use the value `humidity`. A602S sends it in `mode` and A603S in `workMode`. Manual mist control and a humidity target are separate operating modes.

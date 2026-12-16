@@ -9,13 +9,13 @@ import {
 
 import { AccessoryThisType } from '../VeSyncAccessory';
 import { Mode } from '../api/VeSyncFan';
-import { DevicePrefix } from '../api/deviceTypes';
+import { DevicePrefix, isLV600S } from '../api/deviceTypes';
 import { debounceSet } from '../utils/debounce';
 
 /**
  * HomeKit presents mist as fan speed. Zero stops the entire humidifier.
  * For positive values, power and mode changes must succeed before setting
- * the device level. Models that accept level changes in Auto stay in Auto.
+ * the device level. On LV600S, choosing a level selects Manual control.
  */
 const characteristic: {
   get: CharacteristicGetHandler;
@@ -40,11 +40,13 @@ const characteristic: {
       }
 
       if (!device.isOn) await checked(device.setPower(true));
-      // O601S is the warm-capable exception that still needs Manual mode.
+      // On LV600S the reported automatic output can already match the
+      // requested level. Selecting that level still means taking control.
       const needsManual =
-        (!device.deviceType.hasWarmMode ||
+        isLV600S(device.model) ||
+        ((!device.deviceType.hasWarmMode ||
           device.model.startsWith(DevicePrefix.O601S)) &&
-        device.mode !== Mode.Manual;
+          device.mode !== Mode.Manual);
 
       if (needsManual) {
         await checked(device.changeMode(Mode.Manual));

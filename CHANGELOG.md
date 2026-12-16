@@ -1,3 +1,9 @@
+## [1.23.4-nima.7] - 2026-Dec-16
+
+- Confirm Manual mode before sending an LV600S mist level, including a repeated level.
+- Cover slider transitions, ignored mode commands, heat, power and level conversion with integration and unit tests.
+- Rebuild before packing and exclude numbered duplicate build files.
+
 ## [1.23.4-nima.6] - 2026-Dec-15
 
 - Correct LV600S automatic humidity control and verify the mode before sending a new target.

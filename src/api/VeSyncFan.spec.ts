@@ -746,7 +746,9 @@ describe('HomeKit write reliability', () => {
   it('coalesces the same slider while preserving independent mist and warm changes', async () => {
     const client = createClient();
     const fan = createFan(client, LV600S_OLD);
-    stubGetDeviceInfo(client, { result: { result: { enabled: true } } });
+    stubGetDeviceInfo(client, {
+      result: { result: { enabled: true, mode: Mode.Manual } },
+    });
     await fan.updateInfo();
     const { calls } = stubSendCommand(client);
     await Promise.all([
@@ -761,7 +763,9 @@ describe('HomeKit write reliability', () => {
   it('reserves off for zero on both sliders', async () => {
     const client = createClient();
     const fan = createFan(client, LV600S_OLD);
-    stubGetDeviceInfo(client, { result: { result: { enabled: true } } });
+    stubGetDeviceInfo(client, {
+      result: { result: { enabled: true, mode: Mode.Manual } },
+    });
     await fan.updateInfo();
     stubSendCommand(client);
     await Promise.all([control(fan, Mist, 1), control(fan, Warm, 16)]);
@@ -1043,6 +1047,108 @@ async function integrationFixture() {
 
 // Let the accessory publish normalized values after HAP commits the raw write.
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+describe('LV600S slider mode selection', () => {
+  // Start with real HomeKit handlers and a simulated VeSync confirmation.
+  // Keep level 5 in the cache to exercise the same-level transition.
+  async function humidityFixture() {
+    const f = await integrationFixture();
+    try {
+      stubGetDeviceInfo(f.client, {
+        result: { result: { mode: Mode.Humidity, enabled: true } },
+      });
+      await f.target.handleSetRequest(57);
+      await flush();
+      assert.equal(f.device.mode, Mode.Humidity);
+      assert.equal(f.device.targetHumidity, 57);
+      f.calls.length = 0;
+      return f;
+    } catch (error) {
+      f.bridge.stopPolling();
+      throw error;
+    }
+  }
+
+  for (const [percent, level] of [
+    [44, 4],
+    [56, 5],
+  ]) {
+    it(`confirms Manual before selecting mist level ${level} from level 5`, async () => {
+      const f = await humidityFixture();
+      try {
+        f.client.getDeviceInfo = async () => {
+          assert.deepEqual(f.calls, [
+            { method: BypassMethod.MODE, body: { mode: 'manual' } },
+          ]);
+          return { result: { result: { mode: Mode.Manual, enabled: true } } };
+        };
+        await f.speed.handleSetRequest(percent);
+        await flush();
+        assert.equal(f.device.mode, Mode.Manual);
+        assert.equal(f.speed.value, percent);
+        assert.deepEqual(f.calls[1], {
+          method: BypassMethod.MIST_LEVEL,
+          body: { level, type: 'mist', id: 0 },
+        });
+      } finally {
+        f.bridge.stopPolling();
+      }
+    });
+  }
+
+  it('withholds mist if Manual is acknowledged but never confirmed', async () => {
+    const f = await humidityFixture();
+    try {
+      await assert.rejects(f.speed.handleSetRequest(44), (e) => e === -70402);
+      await flush();
+      assert.deepEqual(
+        f.calls.map((call) => call.method),
+        [BypassMethod.MODE],
+      );
+      assert.equal(f.device.mode, Mode.Humidity);
+      assert.equal(f.speed.value, 56);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+
+  for (const percent of [33, 0]) {
+    it(`keeps humidity control and main power at warm mist ${percent}%`, async () => {
+      const f = await humidityFixture();
+      try {
+        await f.ws.handleSetRequest(percent);
+        await flush();
+        assert.equal(f.device.isOn, true);
+        assert.equal(f.device.mode, Mode.Humidity);
+        assert.equal(f.ws.value, percent);
+        assert.ok(f.calls.every((call) => call.method !== BypassMethod.MODE));
+      } finally {
+        f.bridge.stopPolling();
+      }
+    });
+  }
+
+  it('powers off directly when Mist goes to zero in humidity mode', async () => {
+    const f = await humidityFixture();
+    try {
+      await f.speed.handleSetRequest(0);
+      await flush();
+      assert.equal(f.device.isOn, false);
+      assert.deepEqual(
+        f.calls.map((call) => call.method),
+        [BypassMethod.SWITCH],
+      );
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+
+  it('round trips all nine cool and three warm levels including off', () => {
+    for (const max of [9, 3])
+      for (let level = 0; level <= max; level++)
+        assert.equal(toLevel(toPercent(level, max), max), level);
+  });
+});
+
 describe('Homebridge HAP write integration', () => {
   it('waits for confirmed humidity mode and reuses it across slider writes', async () => {
     const f = await integrationFixture();
