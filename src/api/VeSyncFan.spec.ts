@@ -204,16 +204,17 @@ describe('VeSyncFan.setTargetHumidity', () => {
 });
 
 describe('VeSyncFan.changeMode', () => {
-  it('does not remap Auto to Humidity for the old-format LUH-A602S', async () => {
+  it('confirms Humidity using the legacy LUH-A602S mode field', async () => {
     const client = createClient();
     const { calls } = stubSendCommand(client);
     const fan = createFan(client, LV600S_OLD, { mode: Mode.Manual });
 
+    stubGetDeviceInfo(client, { result: { result: { mode: 'humidity' } } });
     await fan.changeMode(Mode.Auto);
 
     assert.equal(calls[0].method, BypassMethod.MODE);
-    assert.deepEqual(calls[0].body, { mode: 'auto' });
-    assert.equal(fan.mode, Mode.Auto);
+    assert.deepEqual(calls[0].body, { mode: 'humidity' });
+    assert.equal(fan.mode, Mode.Humidity);
   });
 
   it('remaps Auto to Humidity for the new-format LUH-A603S', async () => {
@@ -221,6 +222,7 @@ describe('VeSyncFan.changeMode', () => {
     const { calls } = stubSendCommand(client);
     const fan = createFan(client, LV600S_NEW, { mode: Mode.Manual });
 
+    stubGetDeviceInfo(client, { result: { result: { workMode: 'humidity' } } });
     await fan.changeMode(Mode.Auto);
 
     assert.deepEqual(calls[0].body, { workMode: 'humidity' });
@@ -1026,6 +1028,9 @@ async function integrationFixture() {
     client,
     calls,
     bridge,
+    target: a
+      .getService('Humidifier')
+      .getCharacteristic(C.RelativeHumidityHumidifierThreshold),
     power: mist.getCharacteristic(C.On),
     speed: mist.getCharacteristic(C.RotationSpeed),
     heat: warm.getCharacteristic(C.On),
@@ -1039,6 +1044,73 @@ async function integrationFixture() {
 // Let the accessory publish normalized values after HAP commits the raw write.
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 describe('Homebridge HAP write integration', () => {
+  it('waits for confirmed humidity mode and reuses it across slider writes', async () => {
+    const f = await integrationFixture();
+    try {
+      let reads = 0;
+      f.client.getDeviceInfo = async () => {
+        // The first cloud response still describes the previous mode.
+        assert.equal(f.calls.length, 1);
+        return {
+          result: { result: { mode: ++reads === 1 ? 'manual' : 'humidity' } },
+        };
+      };
+      await f.target.handleSetRequest(56);
+      await flush();
+      assert.equal(f.target.value, 56);
+      await f.target.handleSetRequest(55);
+      await flush();
+      assert.equal(f.target.value, 55);
+      assert.equal(reads, 2);
+      assert.deepEqual(f.calls, [
+        { method: BypassMethod.MODE, body: { mode: 'humidity' } },
+        { method: BypassMethod.HUMIDITY, body: { target_humidity: 56, id: 0 } },
+        { method: BypassMethod.HUMIDITY, body: { target_humidity: 55, id: 0 } },
+      ]);
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+
+  it('keeps the last target when an accepted mode command leaves the unit in Manual', async () => {
+    const f = await integrationFixture();
+    try {
+      await assert.rejects(f.target.handleSetRequest(56), (e) => e === -70402);
+      await flush();
+      assert.equal(f.target.value, 50);
+      assert.equal(f.device.mode, Mode.Manual);
+      assert.deepEqual(
+        f.calls.map((call) => call.method),
+        [BypassMethod.MODE],
+      );
+    } finally {
+      f.bridge.stopPolling();
+    }
+  });
+
+  it('reports a nested device rejection without leaking response text', async () => {
+    const client = createClient();
+    const warnings: string[] = [];
+    Object.assign(client, {
+      log: {
+        ...NOOP_LOGGER,
+        warn: (message: string) => warnings.push(message),
+      },
+      ensureValidToken: async () => {},
+      api: {
+        put: async () => ({
+          data: { code: 0, msg: 'private', result: { code: 11016000 } },
+        }),
+      },
+    });
+    const fan = createFan(client, LV600S_OLD);
+    assert.equal(await fan.setTargetHumidity(56), false);
+    assert.equal(fan.targetHumidity, 55);
+    assert.deepEqual(warnings, [
+      'VeSync rejected setTargetHumidity (cloud=0, device=11016000)',
+    ]);
+  });
+
   for (const isWarm of [true, false])
     for (const sliderFirst of [true, false]) {
       it(

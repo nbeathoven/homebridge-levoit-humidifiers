@@ -8,7 +8,7 @@ import {
 
 import { AccessoryThisType } from '../VeSyncAccessory';
 import { Mode } from '../api/VeSyncFan';
-import { DevicePrefix, isLV600S, isNewFormatDevice } from '../api/deviceTypes';
+import { DevicePrefix, isLV600S } from '../api/deviceTypes';
 import { debounceSet } from '../utils/debounce';
 
 /**
@@ -49,34 +49,27 @@ const characteristic: {
           Math.max(minHumidityLevel, Math.round(finalValue)),
         );
 
-        // Older LV600S models use Auto. Newer ones call it Humidity.
-        // AutoPro models vary by which target mode their firmware accepts.
-        let targetMode: Mode;
-        if (
-          (isLV600S(device.model) && isNewFormatDevice(device.model)) ||
-          (device.deviceType.hasAutoProMode &&
-            device.deviceType.humiditySliderTargetsAutoMode)
-        ) {
-          targetMode = Mode.Humidity;
-        } else if (device.deviceType.hasAutoProMode) {
-          targetMode = Mode.AutoPro;
+        // The LV600S rejects targets in Manual and Sleep. changeMode
+        // skips a fresh match and confirms any transition with VeSync.
+        if (isLV600S(device.model)) {
+          await checked(device.changeMode(Mode.Humidity));
         } else {
-          targetMode = Mode.Auto;
-        }
-
-        // LV600S / Oasis cannot change target humidity in Sleep mode
-        const canSetTargetHumidityInSleep =
-          !isLV600S(device.model) &&
-          !device.model.startsWith(DevicePrefix.OASIS) &&
-          !device.model.startsWith(DevicePrefix.OASIS_1000S);
-
-        // Switch to auto-like mode if currently in Manual or Sleep (for LV600S/Oasis)
-        const requiresModeChange =
-          device.mode === Mode.Manual ||
-          (device.mode === Mode.Sleep && !canSetTargetHumidityInSleep);
-
-        if (requiresModeChange) {
-          await checked(device.changeMode(targetMode));
+          // Oasis must leave Sleep. Other families can keep their sleep
+          // settings while the target changes.
+          const oasis =
+            device.model.startsWith(DevicePrefix.OASIS) ||
+            device.model.startsWith(DevicePrefix.OASIS_1000S);
+          if (
+            device.mode === Mode.Manual ||
+            (oasis && device.mode === Mode.Sleep)
+          ) {
+            const mode =
+              device.deviceType.hasAutoProMode &&
+              device.deviceType.humiditySliderTargetsAutoMode
+                ? Mode.Humidity
+                : Mode.Auto;
+            await checked(device.changeMode(mode));
+          }
         }
 
         await checked(device.setTargetHumidity(target));

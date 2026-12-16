@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { writeSignal } from '../utils/write';
 import { timing } from '../utils/timing';
 import AsyncLock from 'async-lock';
 import deviceTypes, {
@@ -402,15 +404,9 @@ export default class VeSyncFan {
    * @returns true if successful, false otherwise
    */
   public async changeMode(mode: Mode): Promise<boolean> {
-    // Only the newer LUH-A603S uses "Humidity" as its Auto-equivalent workMode;
-    // the older LUH-A602S uses plain "auto".
-    if (
-      isLV600S(this.model) &&
-      isNewFormatDevice(this.model) &&
-      mode == Mode.Auto
-    ) {
-      mode = Mode.Humidity;
-    }
+    // Both LV600S generations call automatic control "humidity". Only
+    // the payload key differs (mode on A602S, workMode on A603S).
+    if (isLV600S(this.model) && mode === Mode.Auto) mode = Mode.Humidity;
     // Some models use "AutoPro" mode instead of "Auto"
     if (this.deviceType.hasAutoProMode && mode == Mode.Auto) {
       mode = Mode.AutoPro;
@@ -428,12 +424,34 @@ export default class VeSyncFan {
       BypassMethod.MODE,
       modeJson,
     );
+    if (success && mode === Mode.Humidity && isLV600S(this.model)) {
+      // An accepted mode command can leave the device in Manual. Read
+      // directly so the cache's post-write grace period cannot mask it.
+      if (!(await this.confirmHumidityMode())) return false;
+    }
     if (success) {
       this.acknowledge('mode');
       this._mode = mode;
     }
 
     return success;
+  }
+
+  /** Allow one delayed status read for cloud lag, without resending the command. */
+  private async confirmHumidityMode(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt)
+        await delay(timing.modeRetry, undefined, { signal: writeSignal() });
+      const status = (await this.client.getDeviceInfo(this))?.result?.result;
+      const mode = isNewFormatDevice(this.model)
+        ? status?.workMode
+        : status?.mode;
+      if (mode === Mode.Humidity) return true;
+    }
+    this.client.log.warn(
+      'LV600S did not confirm humidity mode. Skipping target change.',
+    );
+    return false;
   }
 
   /**

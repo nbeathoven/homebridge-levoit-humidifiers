@@ -5,6 +5,7 @@
 const cloudGrace = 5_000;
 export const timing = {
   sliderQuietPeriod: 300,
+  modeRetry: 500,
   // HAP times out at nine seconds. Reserve time to report a failed write.
   writeDeadline: 7_500,
   defaultRequestTimeout: 5_500,

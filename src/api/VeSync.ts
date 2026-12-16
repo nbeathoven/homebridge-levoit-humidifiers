@@ -871,6 +871,15 @@ export default class VeSync {
         '[SEND COMMAND]',
         `${method} response=${code} device=${deviceCode ?? 'absent'}`,
       );
+      // Keep device rejections visible without logging account data,
+      // device identifiers or arbitrary text from the cloud response.
+      if (!isSuccess) {
+        const numeric = (value: unknown) =>
+          typeof value === 'number' ? value : 'unknown';
+        this.log.warn(
+          `VeSync rejected ${method} (cloud=${numeric(code)}, device=${numeric(deviceCode)})`,
+        );
+      }
       return isSuccess;
     }, true);
   }
@@ -887,7 +896,10 @@ export default class VeSync {
   public async getDeviceInfo(
     fan: VeSyncFan,
   ): Promise<DeviceInfoResponse | null> {
+    // Mode verification belongs to the initiating write and shares its deadline.
+    const signal = writeSignal();
     return this.request(async () => {
+      if (signal?.aborted) throw new Error('VeSync request expired');
       if (!this.api) {
         throw new Error('The user is not logged in!');
       }
@@ -905,7 +917,7 @@ export default class VeSync {
         },
         {
           timeout: Math.min(this.requestTimeoutMs, timing.statusTimeout),
-          signal: AbortSignal.timeout(timing.statusDeadline),
+          signal: signal ?? AbortSignal.timeout(timing.statusDeadline),
         },
       );
 
@@ -924,7 +936,7 @@ export default class VeSync {
       if (response.data?.code !== 0 || (response.data.result?.code ?? 0) !== 0)
         throw new Error('Invalid VeSync status response');
       return response.data;
-    });
+    }, Boolean(signal));
   }
 
   /**

@@ -1,3 +1,8 @@
+## [1.23.4-nima.6] - 2026-Dec-15
+
+- Correct LV600S automatic humidity control and verify the mode before sending a new target.
+- Report numeric VeSync rejection codes and test slider success, delayed mode changes and ignored commands.
+
 ## [1.23.4] - 2026-Dec-03
 
 ### Added
